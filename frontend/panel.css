@@ -124,6 +124,8 @@ textarea, input {
 textarea { display: block; resize: vertical; }
 .horario { display: grid; grid-template-columns: minmax(0, 3fr) minmax(0, 2fr); gap: .75rem; margin-top: 1rem; }
 .franja { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+.enviar-al-inicio { display: flex; align-items: center; gap: .5rem; margin: .8rem 0 0; }
+.enviar-al-inicio input { flex: none; width: 1rem; height: 1rem; min-height: 0; margin: 0; accent-color: #146344; }
 
 button {
     width: 100%;
@@ -158,6 +160,9 @@ fieldset:disabled textarea, fieldset:disabled input { background: #f1f4f1; }
 .encabezado-lista, .fila-encabezado { display: flex; justify-content: space-between; align-items: center; gap: .6rem; }
 .encabezado-lista { margin-bottom: 1rem; }
 .encabezado-lista h2 { margin: 0; }
+#seccion-repetitivo .encabezado-lista { flex-wrap: wrap; }
+.acciones-repetitivos { display: flex; gap: .6rem; margin-left: auto; }
+.acciones-repetitivos .secundario { width: auto; padding: .25rem .65rem; }
 .tacho, .cruz {
     display: grid;
     place-items: center;

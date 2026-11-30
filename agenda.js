@@ -33,6 +33,7 @@ function migrar(db) {
             intervalo INTEGER NOT NULL,
             inicio TEXT NOT NULL,
             fin TEXT NOT NULL,
+            enviarAlInicio INTEGER NOT NULL DEFAULT 0 CHECK (enviarAlInicio IN (0, 1)),
             estado TEXT NOT NULL DEFAULT 'activo',
             proximoEnvio INTEGER,
             enviados INTEGER NOT NULL DEFAULT 0,
@@ -53,8 +54,12 @@ function migrar(db) {
     }
     // Las filas anteriores conservan un orden de alta por ID cuando no tienen fecha de creación.
     if (!columnas.has('creadoEn')) db.exec('ALTER TABLE mensajes ADD COLUMN creadoEn INTEGER');
-    if (!db.prepare('PRAGMA table_info(repetitivos)').all().some(({ name }) => name === 'creadoEn')) {
+    const columnasReglas = new Set(db.prepare('PRAGMA table_info(repetitivos)').all().map(({ name }) => name));
+    if (!columnasReglas.has('creadoEn')) {
         db.exec('ALTER TABLE repetitivos ADD COLUMN creadoEn INTEGER');
+    }
+    if (!columnasReglas.has('enviarAlInicio')) {
+        db.exec('ALTER TABLE repetitivos ADD COLUMN enviarAlInicio INTEGER NOT NULL DEFAULT 0 CHECK (enviarAlInicio IN (0, 1))');
     }
     db.exec('COMMIT');
 }
@@ -78,7 +83,7 @@ function openAgenda(filename, now) {
         WHERE estado = 'enviando' OR (estado = 'pendiente' AND programadoPara <= ?)
     `).run(arranque);
     const recuperar = db.prepare("SELECT * FROM repetitivos WHERE estado IN ('activo', 'enviando')");
-    const reanudar = db.prepare(`
+    const actualizarTurno = db.prepare(`
         UPDATE repetitivos SET estado = ?, proximoEnvio = ?, detalle = ?
         WHERE id = ? AND estado = ? AND proximoEnvio IS ?
     `);
@@ -96,7 +101,7 @@ function openAgenda(filename, now) {
             const aviso = 'El último envío se interrumpió y quedó sin confirmar.';
             detalle = siguiente === null ? `${aviso} ${detalle}` : aviso;
         }
-        reanudar.run(estado, siguiente, detalle, regla.id, regla.estado, regla.proximoEnvio);
+        actualizarTurno.run(estado, siguiente, detalle, regla.id, regla.estado, regla.proximoEnvio);
     }
 
     const programados = db.prepare(`
@@ -129,11 +134,22 @@ function openAgenda(filename, now) {
     `);
     const insertarRegla = db.prepare(`
         INSERT INTO repetitivos (
-            id, texto, creadoEn, destinatarioId, destinatarioNombre, destinatarioTipo, intervalo, inicio, fin, proximoEnvio
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING *
+            id, texto, creadoEn, destinatarioId, destinatarioNombre, destinatarioTipo,
+            intervalo, inicio, fin, enviarAlInicio, proximoEnvio
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) RETURNING *
     `);
+    const obtenerRegla = db.prepare('SELECT * FROM repetitivos WHERE id = ?');
     const detener = db.prepare(`
-        UPDATE repetitivos SET estado = 'detenido', proximoEnvio = NULL WHERE id = ? RETURNING *
+        UPDATE repetitivos SET estado = 'detenido', proximoEnvio = NULL
+        WHERE id = ? AND estado IN ('activo', 'enviando') RETURNING *
+    `);
+    const detenerTodas = db.prepare(`
+        UPDATE repetitivos SET estado = 'detenido', proximoEnvio = NULL
+        WHERE estado IN ('activo', 'enviando') RETURNING id
+    `);
+    const activarRegla = db.prepare(`
+        UPDATE repetitivos SET estado = 'activo', proximoEnvio = ?
+        WHERE id = ? AND estado = 'detenido' RETURNING *
     `);
     const tomar = db.prepare(`
         UPDATE mensajes SET estado = 'enviando'
@@ -159,10 +175,10 @@ function openAgenda(filename, now) {
     `);
     const terminarRegla = db.prepare(`
         UPDATE repetitivos
-        SET estado = CASE WHEN estado = 'detenido' THEN 'detenido' ELSE 'activo' END,
-            proximoEnvio = CASE WHEN estado = 'detenido' THEN NULL ELSE ? END,
+        SET estado = CASE WHEN estado = 'enviando' THEN 'activo' ELSE estado END,
+            proximoEnvio = CASE WHEN estado = 'enviando' THEN ? ELSE proximoEnvio END,
             enviados = enviados + ?, detalle = ?
-        WHERE id = ? AND estado IN ('enviando', 'detenido')
+        WHERE id = ?
     `);
 
     let envioEnCurso;
@@ -240,7 +256,7 @@ function openAgenda(filename, now) {
             const creadoEn = now();
             return insertarRegla.get(
                 ultimo, texto, creadoEn, destinatario.id, destinatario.nombre, destinatario.tipo,
-                regla.intervalo, regla.inicio, regla.fin, proximoHorario(regla, creadoEn),
+                regla.intervalo, regla.inicio, regla.fin, Number(regla.enviarAlInicio), proximoHorario(regla, creadoEn + 1),
             );
         },
         eliminar(lista, seleccion) {
@@ -252,7 +268,16 @@ function openAgenda(filename, now) {
             return { ids, enCurso };
         },
         detenerRegla(id) {
-            return detener.get(id);
+            return detener.get(id) ?? obtenerRegla.get(id);
+        },
+        detenerTodas() {
+            return detenerTodas.all().map(({ id }) => id);
+        },
+        reanudarRegla(id) {
+            const regla = obtenerRegla.get(id);
+            if (regla?.estado !== 'detenido') return regla;
+            const siguiente = proximoHorario(regla, now() + 1);
+            return siguiente === null ? regla : activarRegla.get(siguiente, id);
         },
         async procesar(whatsapp) {
             await procesarPuntual(whatsapp);
@@ -265,7 +290,7 @@ function openAgenda(filename, now) {
                 if (horario > instante) {
                     const desconectado = conectadoDesde === null || regla.proximoEnvio < conectadoDesde;
                     const detalle = desconectado ? avisoDesconexion : regla.detalle;
-                    reanudar.run('activo', horario, detalle, regla.id, 'activo', regla.proximoEnvio);
+                    actualizarTurno.run('activo', horario, detalle, regla.id, 'activo', regla.proximoEnvio);
                     continue;
                 }
 

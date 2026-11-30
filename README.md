@@ -30,8 +30,8 @@ Consultá la IPv4 de la PC con `ipconfig` y abrí `http://IP-DE-LA-PC:3000` desd
 
 ### Elegir el destinatario
 
-1. Escribí el nombre completo tal como aparece en WhatsApp y hacé clic en **Guardar**. La búsqueda ignora mayúsculas, minúsculas y espacios al principio o al final.
-2. Si hay varios chats con el mismo nombre, elegí el correcto. El panel muestra el tipo de chat y su identificador. Si están disponibles, también muestra la última actividad y la cantidad de participantes.
+1. Escribí el nombre y hacé clic en **Guardar**. El panel busca grupos por el nombre del chat y personas por el nombre del chat o de la agenda de WhatsApp, incluso si todavía no tienen un chat. La búsqueda ignora mayúsculas, tildes y espacios sobrantes.
+2. Si hay una única coincidencia exacta, el panel la confirma. Si hay varios destinatarios con ese nombre o solo hay coincidencias parciales, elegí una opción para guardarla. El panel muestra el nombre original, el tipo y, cuando está disponible, los últimos cuatro dígitos del teléfono.
 
 Cada sección tiene su propio selector. Al cambiar el destinatario del formulario, los mensajes ya programados conservan el chat que seleccionaste al crearlos.
 

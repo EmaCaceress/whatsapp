@@ -86,27 +86,38 @@ function Cruz({ etiqueta, motivo, onClick }) {
     );
 }
 
-function EncabezadoLista({ lista, elementos, confirmarBorrado }) {
+function EncabezadoLista({ lista, elementos, confirmarBorrado, confirmarDetencion }) {
     const bloqueada = lista === 'repetitivos' && elementos.some(repetitivoActivo);
     const motivo = bloqueada ? 'Detené los mensajes repetitivos activos para vaciar la lista.' : undefined;
+    const tacho = <Tacho etiqueta={`Vaciar lista ${listas[lista]}`} titulo={motivo} disabled={bloqueada || elementos.length === 0}
+        onClick={() => confirmarBorrado({ lista, ids: elementos.map(({ id }) => id) })} />;
     return (
         <div className="encabezado-lista">
             <div>
                 <h2 id={`lista-${lista}`} tabIndex={-1}>{listas[lista]}</h2>
                 {motivo && <p className="detalle">{motivo}</p>}
             </div>
-            <Tacho etiqueta={`Vaciar lista ${listas[lista]}`} titulo={motivo} disabled={bloqueada || elementos.length === 0}
-                onClick={() => confirmarBorrado({ lista, ids: elementos.map(({ id }) => id) })} />
+            {confirmarDetencion ? (
+                <div className="acciones-repetitivos">
+                    <button type="button" className="secundario" disabled={!bloqueada} onClick={confirmarDetencion}>
+                        Detener todos
+                    </button>
+                    {tacho}
+                </div>
+            ) : tacho}
         </div>
     );
 }
 
-function ConfirmarBorrado({ confirmacion, alCerrar, alEliminar }) {
+function ConfirmarAccion({ confirmacion, reglasActivas, alCerrar, alConfirmar }) {
     const dialogo = useRef(null);
-    const [eliminando, setEliminando] = useState(false);
+    const [ocupado, setOcupado] = useState(false);
     const [error, setError] = useState('');
-    const { lista, ids, elemento } = confirmacion;
+    const { lista, ids, elemento, detenerTodos } = confirmacion;
     const nombreElemento = lista === 'repetitivos' ? 'regla' : 'mensaje';
+    const tituloBorrado = elemento ? `Eliminar ${nombreElemento}` : `Vaciar lista «${listas[lista]}»`;
+    const titulo = detenerTodos ? '¿Detener todos los mensajes repetitivos?' : tituloBorrado;
+    const etiqueta = detenerTodos ? 'Detener todos' : 'Eliminar';
 
     useEffect(() => {
         dialogo.current.showModal();
@@ -117,18 +128,19 @@ function ConfirmarBorrado({ confirmacion, alCerrar, alEliminar }) {
         alCerrar();
     }
 
-    async function eliminar(evento) {
+    async function confirmar(evento) {
         evento.preventDefault();
-        if (eliminando) return;
-        setEliminando(true);
+        if (ocupado || (detenerTodos && reglasActivas === 0)) return;
+        setOcupado(true);
         setError('');
         try {
-            await alEliminar(confirmacion);
+            await alConfirmar(confirmacion);
             cerrar();
             document.getElementById(`lista-${lista}`)?.focus();
         } catch (error) {
-            setError(errorSolicitud(error, 'No se pudo confirmar la eliminación. Volvé a intentar.'));
-            setEliminando(false);
+            const detalle = detenerTodos ? 'No se pudo confirmar que las reglas se detuvieron.' : 'No se pudo confirmar la eliminación.';
+            setError(errorSolicitud(error, `${detalle} Volvé a intentar.`));
+            setOcupado(false);
         }
     }
 
@@ -136,19 +148,27 @@ function ConfirmarBorrado({ confirmacion, alCerrar, alEliminar }) {
         <dialog ref={dialogo} className="tarjeta confirmacion" aria-labelledby="confirmacion-titulo"
             aria-describedby="confirmacion-detalle" onCancel={evento => {
                 evento.preventDefault();
-                if (!eliminando) cerrar();
+                if (!ocupado) cerrar();
             }}>
-            <h2 id="confirmacion-titulo">{elemento ? `Eliminar ${nombreElemento}` : `Vaciar lista «${listas[lista]}»`}</h2>
+            <h2 id="confirmacion-titulo">{titulo}</h2>
             <div id="confirmacion-detalle">
-                {elemento
-                    ? <p className="confirmacion-elemento">{elemento.destinatarioNombre} · {elemento.texto}</p>
-                    : <p>Se {ids.length === 1 ? 'eliminará' : 'eliminarán'} {ids.length} {nombreElemento}{ids.length === 1 ? '' : 's'} de esta lista.</p>}
-                {efectosAlEliminar[lista] && <p className="detalle">{efectosAlEliminar[lista]}</p>}
+                {detenerTodos ? (
+                    <p>{reglasActivas === 1 ? 'Se detendrá 1 regla activa.' : `Se detendrán ${reglasActivas} reglas activas.`}</p>
+                ) : (
+                    <>
+                        {elemento
+                            ? <p className="confirmacion-elemento">{elemento.destinatarioNombre} · {elemento.texto}</p>
+                            : <p>Se {ids.length === 1 ? 'eliminará' : 'eliminarán'} {ids.length} {nombreElemento}{ids.length === 1 ? '' : 's'} de esta lista.</p>}
+                        {efectosAlEliminar[lista] && <p className="detalle">{efectosAlEliminar[lista]}</p>}
+                    </>
+                )}
             </div>
             {error && <p className="aviso error" role="alert">{error}</p>}
-            <form className="confirmacion-acciones" onSubmit={eliminar}>
-                <button type="button" className="secundario" autoFocus disabled={eliminando} onClick={cerrar}>Cancelar</button>
-                <button type="submit" className="peligro" disabled={eliminando}>{eliminando ? 'Eliminando…' : 'Eliminar'}</button>
+            <form className="confirmacion-acciones" onSubmit={confirmar}>
+                <button type="button" className="secundario" autoFocus disabled={ocupado} onClick={cerrar}>Cancelar</button>
+                <button type="submit" className="peligro" disabled={ocupado || (detenerTodos && reglasActivas === 0)}>
+                    {ocupado ? (detenerTodos ? 'Deteniendo…' : 'Eliminando…') : etiqueta}
+                </button>
             </form>
         </dialog>
     );
@@ -198,7 +218,7 @@ function Lista({ lista, mensajes, ahora, cargando, confirmarBorrado }) {
 
 function SelectorDestinatario({ campo, destinatario, alCambiar, ocupado }) {
     const [nombre, setNombre] = useState('');
-    const [candidatos, setCandidatos] = useState([]);
+    const [sugerencias, setSugerencias] = useState(null);
     const [buscando, setBuscando] = useState(false);
     const [error, setError] = useState('');
     const version = useRef(0);
@@ -207,7 +227,7 @@ function SelectorDestinatario({ campo, destinatario, alCambiar, ocupado }) {
         version.current += 1;
         setNombre(evento.target.value);
         alCambiar(null);
-        setCandidatos([]);
+        setSugerencias(null);
         setError('');
         setBuscando(false);
     }
@@ -218,16 +238,16 @@ function SelectorDestinatario({ campo, destinatario, alCambiar, ocupado }) {
         setError('');
         setBuscando(true);
         try {
-            const { destinatario: confirmado, candidatos: opciones } = await enviarSolicitud('/api/destinatarios', { nombre, id });
+            const { destinatario: confirmado, candidatos, exacta } = await enviarSolicitud('/api/destinatarios', { nombre, id });
             if (solicitud !== version.current) return;
-            setCandidatos(opciones ?? []);
+            setSugerencias(candidatos ? { candidatos, exacta } : null);
             if (confirmado) {
                 setNombre(confirmado.nombre);
                 alCambiar(confirmado);
             }
         } catch (error) {
             if (solicitud !== version.current) return;
-            setCandidatos([]);
+            setSugerencias(null);
             setError(errorSolicitud(error, 'No se pudo verificar el destinatario. Volvé a intentar.'));
         } finally {
             if (solicitud === version.current) setBuscando(false);
@@ -247,18 +267,22 @@ function SelectorDestinatario({ campo, destinatario, alCambiar, ocupado }) {
             {destinatario && (
                 <p className="aviso" role="status">Destinatario confirmado · <strong>{destinatario.nombre}</strong> ({tipos[destinatario.tipo]})</p>
             )}
-            {candidatos.length > 0 && (
+            {sugerencias && (
                 <div className="coincidencias">
-                    <p className="detalle" role="status">Hay varios chats con ese nombre. Elegí uno.</p>
+                    <p className="detalle" role="status">
+                        {sugerencias.exacta
+                            ? 'Hay varios destinatarios con ese nombre. Elegí uno.'
+                            : 'Elegí un destinatario de las sugerencias para guardarlo.'}
+                    </p>
                     <ul>
-                        {candidatos.map(chat => (
-                            <li key={chat.id}>
-                                <button type="button" className="secundario" disabled={buscando}
-                                    onClick={() => void confirmar(chat.id)}>
-                                    <strong>{chat.nombre}</strong> · {tipos[chat.tipo]}
-                                    <small>{chat.id}</small>
-                                    {chat.participantes > 0 && <small>{chat.participantes} participantes</small>}
-                                    {chat.actividad && <small>Última actividad · {formato.format(chat.actividad)}</small>}
+                        {sugerencias.candidatos.map(candidato => (
+                            <li key={candidato.id}>
+                                <button type="button" className="secundario" disabled={ocupado || buscando}
+                                    onClick={() => void confirmar(candidato.id)}>
+                                    <strong>{candidato.nombre}</strong> · {tipos[candidato.tipo]}
+                                    {candidato.terminacionTelefono && <small>Teléfono terminado en {candidato.terminacionTelefono}</small>}
+                                    {candidato.participantes > 0 && <small>{candidato.participantes} participantes</small>}
+                                    {candidato.actividad && <small>Última actividad · {formato.format(candidato.actividad)}</small>}
                                 </button>
                             </li>
                         ))}
@@ -294,7 +318,7 @@ function Formulario({ tipo, ahora, alGuardar }) {
         try {
             await enviarSolicitud(repetitivo ? '/api/repetitivos' : '/api/mensajes', {
                 ...campos,
-                ...(repetitivo ? { intervalo: Number(campos.intervalo) } : {}),
+                ...(repetitivo ? { intervalo: Number(campos.intervalo), enviarAlInicio: campos.enviarAlInicio === 'on' } : {}),
                 destinatarioId: destinatario.id,
             });
             formulario.reset();
@@ -345,6 +369,12 @@ function Formulario({ tipo, ahora, alGuardar }) {
                             </div>
                         </div>
                     )}
+                    {repetitivo && (
+                        <label className="enviar-al-inicio">
+                            <input type="checkbox" name="enviarAlInicio" />
+                            Enviar el primer mensaje al iniciar la franja
+                        </label>
+                    )}
                     <button type="submit">{guardando ? 'Guardando…' : 'Programar'}</button>
                 </fieldset>
                 {aviso && (
@@ -368,21 +398,22 @@ function estadoRepetitivo(regla, ahora) {
     return cuentaRegresiva(regla.proximoEnvio, ahora, true);
 }
 
-function FilaRepetitivo({ regla, ahora, alDetener, confirmarBorrado }) {
-    const [deteniendo, setDeteniendo] = useState(false);
+function FilaRepetitivo({ regla, ahora, alCambiarEstado, confirmarBorrado }) {
+    const [cambiandoEstado, setCambiandoEstado] = useState(false);
     const [error, setError] = useState('');
     const activa = repetitivoActivo(regla);
 
-    async function detener() {
-        setDeteniendo(true);
+    async function cambiarEstado() {
+        const accion = activa ? 'detener' : 'reanudar';
+        setCambiandoEstado(true);
         setError('');
         try {
-            await enviarSolicitud(`/api/repetitivos/${regla.id}/detener`);
-            alDetener();
+            await enviarSolicitud(`/api/repetitivos/${regla.id}/${accion}`);
+            alCambiarEstado();
         } catch (error) {
-            setError(errorSolicitud(error, 'No se pudo confirmar que la programación se detuvo.'));
+            setError(errorSolicitud(error, `No se pudo ${accion} la programación.`));
         } finally {
-            setDeteniendo(false);
+            setCambiandoEstado(false);
         }
     }
 
@@ -405,9 +436,9 @@ function FilaRepetitivo({ regla, ahora, alDetener, confirmarBorrado }) {
                         Próximo envío · {formato.format(regla.proximoEnvio)}
                     </time>
                 )}
-                {activa && (
-                    <button type="button" className="secundario detener" disabled={deteniendo} onClick={detener}>
-                        {deteniendo ? 'Deteniendo…' : 'Detener'}
+                {(activa || regla.estado === 'detenido') && (
+                    <button type="button" className="secundario detener" disabled={cambiandoEstado} onClick={cambiarEstado}>
+                        {activa ? 'Detener' : 'Reanudar'}
                     </button>
                 )}
             </div>
@@ -417,16 +448,18 @@ function FilaRepetitivo({ regla, ahora, alDetener, confirmarBorrado }) {
     );
 }
 
-function ListaRepetitivos({ reglas, ahora, cargando, alDetener, confirmarBorrado }) {
+function ListaRepetitivos({ reglas, ahora, cargando, alCambiarEstado, confirmarBorrado, confirmarDetencion }) {
     return (
         <section className="tarjeta lista" aria-labelledby="lista-repetitivos">
-            <EncabezadoLista lista="repetitivos" elementos={reglas} confirmarBorrado={confirmarBorrado} />
+            <EncabezadoLista lista="repetitivos" elementos={reglas} confirmarBorrado={confirmarBorrado}
+                confirmarDetencion={confirmarDetencion} />
             {cargando ? <p className="vacio">Cargando agenda…</p> : reglas.length === 0 ? (
                 <p className="vacio">No hay mensajes repetitivos.</p>
             ) : (
                 <ul>
                     {reglas.map(regla => (
-                        <FilaRepetitivo key={regla.id} regla={regla} ahora={ahora} alDetener={alDetener} confirmarBorrado={confirmarBorrado} />
+                        <FilaRepetitivo key={regla.id} regla={regla} ahora={ahora} alCambiarEstado={alCambiarEstado}
+                            confirmarBorrado={confirmarBorrado} />
                     ))}
                 </ul>
             )}
@@ -526,7 +559,12 @@ function Panel() {
         setConfirmacion(seleccion);
     }
 
-    async function eliminar({ lista, ids, elemento }) {
+    async function aplicarConfirmacion({ lista, ids, elemento, detenerTodos }) {
+        if (detenerTodos) {
+            await enviarSolicitud('/api/repetitivos/detener-todos');
+            actualizarAgenda();
+            return;
+        }
         const ruta = elemento ? `/api/${lista}/${elemento.id}` : `/api/${lista}`;
         const resultado = await enviarSolicitud(ruta, elemento ? undefined : { ids }, 'DELETE');
         const eliminados = new Set(resultado.ids);
@@ -538,6 +576,7 @@ function Panel() {
     }
 
     const cargando = !agenda && !errorAgenda;
+    const reglas = agenda?.repetitivos ?? [];
     return (
         <main>
             <header className="encabezado">
@@ -562,12 +601,14 @@ function Panel() {
             <section id="seccion-repetitivo" aria-label="Mensajes repetitivos" hidden={seccion !== 'repetitivo'}>
                 <div className="agenda">
                     <Formulario tipo="repetitivo" ahora={ahora} alGuardar={actualizarAgenda} />
-                    <ListaRepetitivos reglas={agenda?.repetitivos ?? []} ahora={ahora} cargando={cargando}
-                        alDetener={actualizarAgenda} confirmarBorrado={confirmarBorrado} />
+                    <ListaRepetitivos reglas={reglas} ahora={ahora} cargando={cargando}
+                        alCambiarEstado={actualizarAgenda} confirmarBorrado={confirmarBorrado}
+                        confirmarDetencion={() => setConfirmacion({ lista: 'repetitivos', detenerTodos: true })} />
                 </div>
             </section>
             {confirmacion && (
-                <ConfirmarBorrado confirmacion={confirmacion} alCerrar={() => setConfirmacion(null)} alEliminar={eliminar} />
+                <ConfirmarAccion confirmacion={confirmacion} reglasActivas={reglas.filter(repetitivoActivo).length}
+                    alCerrar={() => setConfirmacion(null)} alConfirmar={aplicarConfirmacion} />
             )}
         </main>
     );

@@ -17,10 +17,10 @@ export function minutosDelDia(hora) {
     return horas * 60 + minutos;
 }
 
-export function proximoHorario({ inicio, fin, intervalo }, desde) {
+export function proximoHorario({ inicio, fin, intervalo, enviarAlInicio }, desde) {
     const apertura = minutosDelDia(inicio);
     const cierre = minutosDelDia(fin);
-    const primerTurno = apertura + intervalo;
+    const primerTurno = enviarAlInicio ? apertura : apertura + intervalo;
     if (!(primerTurno <= cierre)) return null;
 
     let dia = DateTime.fromMillis(desde, { zone: ZONA });

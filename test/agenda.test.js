@@ -15,10 +15,12 @@ const tecnicos = { id: { _serialized: '456@g.us' }, name: 'Técnicos', isGroup: 
 const contacto = { id: { _serialized: '789@c.us' }, name: 'Técnicos', isGroup: false };
 
 class WhatsAppSimulado extends EventEmitter {
-    constructor(enviar = async () => ({ id: 'confirmado' }), chats = [yo, tecnicos]) {
+    constructor(enviar = async () => ({ id: 'confirmado' }), chats = [yo, tecnicos], contactos = []) {
         super();
         this.estado = 'CONNECTED';
         this.chats = chats;
+        this.contactos = contactos;
+        this.identidades = [];
         this.enviar = enviar;
     }
 
@@ -28,6 +30,14 @@ class WhatsAppSimulado extends EventEmitter {
 
     async getChats() {
         return this.chats;
+    }
+
+    async getContacts() {
+        return this.contactos;
+    }
+
+    async getContactLidAndPhone(ids) {
+        return this.identidades.filter(({ lid, pn }) => ids.includes(lid) || ids.includes(pn));
     }
 
     async getState() {
@@ -98,6 +108,12 @@ async function montar(t, client, preparar) {
         detenerRegla(id) {
             return solicitar(`/repetitivos/${id}/detener`, {});
         },
+        reanudarRegla(id) {
+            return solicitar(`/repetitivos/${id}/reanudar`, {});
+        },
+        detenerTodas() {
+            return solicitar('/repetitivos/detener-todos', {});
+        },
         eliminar(lista, id) {
             return solicitar(`/${lista}/${id}`, undefined, 'DELETE');
         },
@@ -141,6 +157,104 @@ test('requiere WhatsApp listo, un nombre existente y una selección explícita p
     const elegido = await control.buscar('Técnicos', contacto.id._serialized);
     assert.deepEqual(elegido.datos.destinatario, { id: contacto.id._serialized, nombre: 'Técnicos', tipo: 'contacto' });
     assert.equal((await control.programar('Para el contacto', '00:01', contacto.id._serialized)).status, 201);
+});
+
+test('encuentra Gaitán Técnico en la agenda sin chat y confirma las sugerencias antes de programar', async t => {
+    const gaitan = { id: { _serialized: '5491111114812@c.us' }, name: 'Gaitán Técnico', isMyContact: true };
+    const envios = [];
+    const client = new WhatsAppSimulado(async (id, texto) => {
+        envios.push([id, texto]);
+        return { id: 'simulado' };
+    }, [yo], [gaitan]);
+    const control = await montar(t, client);
+    const id = gaitan.id._serialized;
+
+    const parcial = await control.buscar('Gaitan');
+    assert.equal(parcial.status, 200);
+    assert.deepEqual(parcial.datos, {
+        exacta: false,
+        candidatos: [{ id, nombre: gaitan.name, tipo: 'contacto', terminacionTelefono: '4812' }],
+    });
+    assert.equal((await control.programar('Puntual', '00:01', id)).status, 400);
+    assert.equal((await control.repetir('Repetitivo', { destinatarioId: id })).status, 400);
+    const elegido = await control.buscar('Gaitan', id);
+    assert.deepEqual(elegido.datos.destinatario, { id, nombre: gaitan.name, tipo: 'contacto' });
+    const resultado = await control.buscar('  GAITAN   Tecnico  ');
+    assert.deepEqual(resultado.datos.destinatario, elegido.datos.destinatario);
+
+    const puntual = await control.programar('Puntual', '00:21', id);
+    const repetitivo = await control.repetir('Repetitivo', { destinatarioId: id, inicio: '00:01', fin: '00:41' });
+    assert.equal(puntual.status, 201);
+    assert.equal(repetitivo.status, 201);
+    assert.equal(puntual.datos.mensaje.destinatarioId, id);
+    assert.equal(repetitivo.datos.regla.destinatarioId, id);
+
+    client.contactos = [];
+    control.avanzar(21);
+    await hasta(async () => {
+        const { enviados, repetitivos } = await control.agenda();
+        return enviados.length === 1 && repetitivos[0].enviados === 1;
+    });
+    assert.deepEqual(envios.sort((a, b) => a[1].localeCompare(b[1])), [[id, 'Puntual'], [id, 'Repetitivo']]);
+});
+
+test('unifica a Vega Tecnico Personal por ID real y prioriza el nombre de agenda al buscar por cualquiera de los dos nombres', async t => {
+    const chat = { id: { _serialized: '318900011@lid' }, name: 'Vega Tecnico Personal', timestamp: 1800000000 };
+    const vega = { id: { _serialized: '5491111116365@c.us' }, name: 'Vega Técnico de Agenda' };
+    const client = new WhatsAppSimulado(undefined, [chat], [vega]);
+    client.identidades = [{ lid: chat.id._serialized, pn: vega.id._serialized }];
+    const control = await montar(t, client);
+    const esperado = { id: chat.id._serialized, nombre: vega.name, tipo: 'contacto' };
+
+    assert.deepEqual((await control.buscar('Vega Tecnico Personal')).datos.destinatario, esperado);
+    assert.deepEqual((await control.buscar('Vega Tecnico de Agenda')).datos.destinatario, esperado);
+    const parcial = await control.buscar('Vega Tecnico');
+    assert.deepEqual(parcial.datos.candidatos, [{
+        ...esperado, actividad: 1800000000000, terminacionTelefono: '6365',
+    }]);
+
+    client.contactos = [{ ...vega, id: chat.id, name: 'Vega Técnico Personal' }];
+    client.identidades = [];
+    assert.deepEqual((await control.buscar('Vega Tecnico Personal')).datos.destinatario,
+        { ...esperado, nombre: 'Vega Técnico Personal' });
+});
+
+test('distingue dos contactos homónimos y sigue buscando el grupo Yo por el nombre del chat', async t => {
+    const primero = { id: { _serialized: '5491111111234@c.us' }, name: 'Gaitán Técnico' };
+    const segundo = { id: { _serialized: '5491111111234@lid' }, name: 'Gaitán Técnico' };
+    const client = new WhatsAppSimulado(undefined, [yo], [primero, segundo, { ...yo, name: 'Nombre de agenda' }]);
+    client.identidades = [{ lid: segundo.id._serialized, pn: '5491111119876@c.us' }];
+    const control = await montar(t, client);
+
+    const resultado = await control.buscar('Gaitan Tecnico');
+    assert.equal(resultado.datos.exacta, true);
+    assert.deepEqual(resultado.datos.candidatos, [
+        { id: primero.id._serialized, nombre: primero.name, tipo: 'contacto', terminacionTelefono: '1234' },
+        { id: segundo.id._serialized, nombre: segundo.name, tipo: 'contacto', terminacionTelefono: '9876' },
+    ]);
+    assert.equal((await control.repetir('Ambiguo', { destinatarioId: segundo.id._serialized })).status, 400);
+    assert.equal((await control.buscar('Gaitan Tecnico', segundo.id._serialized)).datos.destinatario.id, segundo.id._serialized);
+    assert.deepEqual((await control.buscar(' yo ')).datos.destinatario, { id: yo.id._serialized, nombre: 'Yo', tipo: 'grupo' });
+    assert.equal((await control.buscar('Nombre de agenda')).status, 404);
+});
+
+test('muestra la carga y los fallos de cada fuente sin confundirlos con una búsqueda sin resultados', async t => {
+    const client = new WhatsAppSimulado();
+    client.estado = 'OPENING';
+    const control = await montar(t, client);
+    client.emit('loading_screen', 40);
+    assert.deepEqual(await control.buscar('Yo'), { status: 503, datos: { error: 'Cargando WhatsApp… 40%' } });
+    client.estado = 'CONNECTED';
+    client.emit('ready');
+
+    for (const metodo of ['getChats', 'getContacts']) {
+        const fallo = t.mock.method(client, metodo, async () => { throw new Error('Consulta simulada fallida'); });
+        const resultado = await control.buscar('Inexistente');
+        fallo.mock.restore();
+        assert.equal(resultado.status, 503);
+        assert.match(resultado.datos.error, /No se pudieron consultar los destinatarios/);
+    }
+    assert.equal((await control.buscar('Inexistente')).status, 404);
 });
 
 test('conserva los dos mensajes para Yo y el tercero para Técnicos al cambiar de chat y reiniciar', async t => {
@@ -344,12 +458,95 @@ test('ubica reglas nuevas sobre intervalos anclados al inicio de la franja', asy
 
     control.avanzar(885);
     assert.equal((await control.repetir('Creada a las 14:45', { inicio: '14:20' })).datos.regla.proximoEnvio, turno(900));
+    assert.equal((await control.repetir('Con envío inicial, creada a las 14:45', {
+        inicio: '14:20', enviarAlInicio: true,
+    })).datos.regla.proximoEnvio, turno(900));
     assert.equal((await control.repetir('Turno justo al cierre', { inicio: '14:20', intervalo: 40 })).datos.regla.proximoEnvio, turno(900));
-    const franjaCorta = await control.repetir('Franja demasiado corta', { inicio: '14:20', intervalo: 41 });
+    const franjaCorta = await control.repetir('Franja demasiado corta', { inicio: '14:20', intervalo: 41, enviarAlInicio: false });
     assert.equal(franjaCorta.status, 400);
-    assert.match(franjaCorta.datos.error, /superar la duración de la franja/);
+    assert.match(franjaCorta.datos.error, /No entraría ningún envío/);
     control.avanzar(901);
     assert.equal((await control.repetir('Creada después del cierre', { inicio: '14:20' })).datos.regla.proximoEnvio, turno(1440 + 880));
+});
+
+test('el envío inicial sale a las 14:20 cada día y admite un intervalo mayor que la franja', async t => {
+    const llamadas = [];
+    const control = await montar(t, new WhatsAppSimulado(async (_id, texto) => {
+        llamadas.push(texto);
+        return { id: 'confirmado' };
+    }));
+    await control.buscar('Yo');
+    const campos = { inicio: '14:20', enviarAlInicio: true };
+    assert.equal((await control.repetir('Opción inválida', { ...campos, enviarAlInicio: 'true' })).status, 400);
+    control.avanzar(850);
+    const normal = await control.repetir('Cada 20 minutos', campos);
+    const larga = await control.repetir('Cada 41 minutos', { ...campos, intervalo: 41 });
+    for (const respuesta of [normal, larga]) {
+        assert.equal(respuesta.status, 201);
+        assert.equal(respuesta.datos.regla.proximoEnvio, turno(860));
+        assert.equal(respuesta.datos.regla.enviarAlInicio, 1);
+    }
+
+    const reglas = async () => (await control.agenda()).repetitivos;
+    control.avanzar(859);
+    await esperar(35);
+    assert.deepEqual(llamadas, []);
+    for (const [minuto, total, siguiente] of [[860, 1, 880], [880, 2, 900], [900, 3, 1440 + 860]]) {
+        control.avanzar(minuto);
+        const [cada41, cada20] = await hasta(async () => {
+            const actuales = await reglas();
+            return actuales[0].enviados === 1 && actuales[1].enviados === total && actuales;
+        });
+        assert.equal(cada20.proximoEnvio, turno(siguiente));
+        assert.equal(cada41.proximoEnvio, turno(1440 + 860));
+    }
+
+    await control.detener();
+    await control.iniciar();
+    await esperar(35);
+    assert.deepEqual((await reglas()).map(({ enviados, enviarAlInicio }) => [enviados, enviarAlInicio]), [[1, 1], [3, 1]]);
+    assert.deepEqual(llamadas, ['Cada 20 minutos', 'Cada 41 minutos', 'Cada 20 minutos', 'Cada 20 minutos']);
+    control.avanzar(1440 + 860);
+    await hasta(async () => (await reglas()).every(({ enviados }, i) => enviados === [2, 4][i]));
+    assert.deepEqual(llamadas.slice(-2), ['Cada 20 minutos', 'Cada 41 minutos']);
+});
+
+test('reanuda la misma regla a las 14:45 para el turno de las 15:00 después de recargar y reiniciar', async t => {
+    const llamadas = [];
+    const control = await montar(t, new WhatsAppSimulado(async (_id, texto) => {
+        llamadas.push(texto);
+        return { id: 'confirmado' };
+    }));
+    await control.buscar('Yo');
+    const campos = { inicio: '14:20', enviarAlInicio: true };
+    const { regla } = (await control.repetir('Reanudar esta', campos)).datos;
+    const { regla: otra } = (await control.repetir('Dejar detenida', campos)).datos;
+    await control.detenerRegla(otra.id);
+    control.avanzar(860);
+    const antes = await hasta(async () => {
+        const [, actual] = (await control.agenda()).repetitivos;
+        return actual.enviados === 1 && actual;
+    });
+    const detenida = { ...antes, estado: 'detenido', proximoEnvio: null };
+    assert.deepEqual((await control.detenerRegla(regla.id)).datos.regla, detenida);
+    assert.deepEqual((await control.agenda()).repetitivos[1], detenida);
+
+    await control.detener();
+    control.avanzar(885);
+    await control.iniciar();
+    assert.deepEqual((await control.agenda()).repetitivos[1], detenida);
+    const reanudada = { ...antes, proximoEnvio: turno(900) };
+    assert.deepEqual((await control.reanudarRegla(regla.id)).datos.regla, reanudada);
+    assert.deepEqual((await control.agenda()).repetitivos, [
+        { ...otra, estado: 'detenido', proximoEnvio: null }, reanudada,
+    ]);
+    await esperar(35);
+    assert.deepEqual(llamadas, ['Reanudar esta']);
+
+    control.avanzar(900);
+    await hasta(async () => (await control.agenda()).repetitivos[1].enviados === 2);
+    assert.deepEqual(llamadas, ['Reanudar esta', 'Reanudar esta']);
+    assert.equal((await control.agenda()).repetitivos[1].proximoEnvio, turno(1440 + 860));
 });
 
 test('salta intervalos durante desconexiones y apagados, y conserva el contador ante un fallo', async t => {
@@ -424,6 +621,74 @@ test('detener durante un envío conserva su confirmación y deja activa la otra 
     }
 });
 
+test('detener todas conserva la confirmación en curso y no permite que vuelvan a activarse', async t => {
+    const llamadas = [];
+    const { promise, resolve } = Promise.withResolvers();
+    const control = await montar(t, new WhatsAppSimulado(async (_id, texto) => {
+        llamadas.push(texto);
+        await promise;
+        return { id: 'confirmado' };
+    }));
+
+    try {
+        await control.buscar('Yo');
+        const { regla: primera } = (await control.repetir('En curso')).datos;
+        const { regla: segunda } = (await control.repetir('Activa')).datos;
+        const { regla: tercera } = (await control.repetir('Ya detenida')).datos;
+        const { regla: detenida } = (await control.detenerRegla(tercera.id)).datos;
+        control.avanzar(500);
+        await hasta(() => llamadas.length === 1);
+
+        const resultado = await control.detenerTodas();
+        assert.equal(resultado.status, 200);
+        assert.deepEqual(new Set(resultado.datos.ids), new Set([primera.id, segunda.id]));
+        const pausadas = [detenida, segunda, primera].map(regla => ({ ...regla, estado: 'detenido', proximoEnvio: null }));
+        assert.deepEqual((await control.agenda()).repetitivos, pausadas);
+        assert.deepEqual((await control.detenerTodas()).datos.ids, []);
+
+        resolve();
+        await hasta(async () => (await control.agenda()).repetitivos[2].enviados === 1);
+        await control.detener();
+        control.avanzar(520);
+        await control.iniciar();
+        await esperar(35);
+        assert.deepEqual((await control.agenda()).repetitivos, [pausadas[0], pausadas[1], { ...pausadas[2], enviados: 1 }]);
+        assert.deepEqual(llamadas, ['En curso']);
+    } finally {
+        resolve();
+    }
+});
+
+test('una confirmación pendiente suma el envío sin reemplazar el turno elegido al reanudar', async t => {
+    const llamadas = [];
+    const { promise, resolve } = Promise.withResolvers();
+    const control = await montar(t, new WhatsAppSimulado(async (_id, texto) => {
+        llamadas.push(texto);
+        await promise;
+        return { id: 'confirmado' };
+    }));
+
+    try {
+        await control.buscar('Yo');
+        const { regla } = (await control.repetir('Reanudar durante el envío', { inicio: '14:20' })).datos;
+        control.avanzar(880);
+        await hasta(() => llamadas.length === 1);
+        await control.detenerRegla(regla.id);
+        control.avanzar(900);
+        const { datos } = await control.reanudarRegla(regla.id);
+        assert.equal(datos.regla.proximoEnvio, turno(1440 + 880));
+        resolve();
+        const actual = await hasta(async () => {
+            const [regla] = (await control.agenda()).repetitivos;
+            return regla.enviados === 1 && regla;
+        });
+        assert.deepEqual(actual, { ...datos.regla, enviados: 1 });
+        assert.equal(llamadas.length, 1);
+    } finally {
+        resolve();
+    }
+});
+
 test('un reinicio recupera una regla interrumpida sin repetir el turno ni sumar una confirmación desconocida', async t => {
     let llamadas = 0;
     const control = await montar(t, new WhatsAppSimulado(async () => ({ id: ++llamadas })));
@@ -461,6 +726,7 @@ test('recalcula reglas anteriores al arrancar y conserva su progreso', async t =
 
     const db = new DatabaseSync(control.databasePath);
     try {
+        db.exec('ALTER TABLE repetitivos DROP COLUMN enviarAlInicio');
         const actualizar = db.prepare('UPDATE repetitivos SET proximoEnvio = ?, enviados = ? WHERE texto = ?');
         actualizar.run(turno(860), 3, 'Inicio antiguo');
         actualizar.run(turno(900), 4, 'Primer turno procesado');
@@ -473,9 +739,9 @@ test('recalcula reglas anteriores al arrancar y conserva su progreso', async t =
 
     control.avanzar(855);
     await control.iniciar();
-    assert.deepEqual((await control.agenda()).repetitivos.map(r => [r.estado, r.proximoEnvio, r.enviados]), [
-        ['sin_horario', null, 1], ['activo', turno(1440 + 880), 5],
-        ['activo', turno(900), 4], ['activo', turno(880), 3],
+    assert.deepEqual((await control.agenda()).repetitivos.map(r => [r.estado, r.proximoEnvio, r.enviados, r.enviarAlInicio]), [
+        ['sin_horario', null, 1, 0], ['activo', turno(1440 + 880), 5, 0],
+        ['activo', turno(900), 4, 0], ['activo', turno(880), 3, 0],
     ]);
     control.avanzar(880);
     await hasta(async () => (await control.agenda()).repetitivos.some(r => r.texto === 'Inicio antiguo' && r.enviados === 4));

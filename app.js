@@ -5,17 +5,19 @@ const express = require('express');
 const { Client, LocalAuth, WAState } = require('whatsapp-web.js');
 const qrcode = require('qrcode-terminal');
 const { openAgenda, avisoDesconexion } = require('./agenda');
+const { buscarDestinatarios, normalizarNombre } = require('./destinatarios');
 const { minutosDelDia, parsearHorario } = require('./horario.mjs');
 
-const normalizarNombre = nombre => nombre.trim().toLocaleLowerCase('es-AR');
 const esId = id => Number.isSafeInteger(id) && id > 0;
 
 function conectarWhatsApp(client, now) {
     let conexion = 'Conectando con WhatsApp…';
     let conectadoDesde = null;
     let cargado = false;
+    let revisionConexion = 0;
 
     function actualizar(estado, mensaje) {
+        if (estado !== (conectadoDesde !== null)) revisionConexion += 1;
         conectadoDesde = estado ? conectadoDesde ?? now() : null;
         conexion = mensaje;
     }
@@ -26,9 +28,11 @@ function conectarWhatsApp(client, now) {
             qrcode.generate(qr, { small: true });
         },
         loading_screen(porcentaje) {
+            if (!cargado) actualizar(false, `Cargando WhatsApp… ${porcentaje}%`);
             console.log(`Carga de WhatsApp: ${porcentaje}%`);
         },
         authenticated() {
+            if (!cargado) actualizar(false, 'Sesión vinculada. Cargando WhatsApp…');
             console.log('Sesión de WhatsApp autenticada.');
         },
         ready() {
@@ -47,6 +51,7 @@ function conectarWhatsApp(client, now) {
             console.error('WhatsApp desconectado:', motivo);
         },
         auth_failure(motivo) {
+            cargado = false;
             actualizar(false, 'No se pudo autenticar WhatsApp. Revisá la terminal.');
             console.error('Error de autenticación:', motivo);
         },
@@ -57,37 +62,23 @@ function conectarWhatsApp(client, now) {
         return conectadoDesde !== null && await client.getState() === WAState.CONNECTED && conectadoDesde !== null;
     }
 
-    async function buscarChats(coincide) {
+    async function consultarDestinatarios(consulta, detalleError) {
         const noDisponible = () => ({
             error: {
                 estado: 'desconectado',
                 detalle: conectadoDesde === null ? conexion : 'WhatsApp todavía no está listo para verificar el destinatario.',
             },
         });
+        const revision = revisionConexion;
         try {
-            if (!await estaConectado()) return noDisponible();
-            const conexionAlBuscar = conectadoDesde;
-            const chats = await client.getChats();
-            if (conectadoDesde !== conexionAlBuscar) return noDisponible();
-            const candidatos = [];
-            for (const chat of chats) {
-                const id = chat.id?._serialized;
-                if (typeof id !== 'string' || typeof chat.name !== 'string') continue;
-                if (!chat.isGroup && !/@(?:c\.us|lid|s\.whatsapp\.net)$/.test(id)) continue;
-                if (!coincide(chat)) continue;
-                candidatos.push({
-                    id,
-                    nombre: chat.name.trim(),
-                    tipo: chat.isGroup ? 'grupo' : 'contacto',
-                    actividad: Number.isFinite(chat.timestamp) && chat.timestamp > 0 ? chat.timestamp * 1000 : null,
-                    participantes: chat.groupMetadata?.participants?.length,
-                });
-            }
-            return { candidatos };
+            if (!await estaConectado() || revision !== revisionConexion) return noDisponible();
+            const resultado = await consulta();
+            if (!await estaConectado() || revision !== revisionConexion) return noDisponible();
+            return resultado;
         } catch (error) {
-            if (conectadoDesde === null) return noDisponible();
-            console.error('Error al consultar los chats de WhatsApp:', error);
-            return { error: { estado: 'error', detalle: 'No se pudieron consultar los chats de WhatsApp. Volvé a intentar.' } };
+            if (conectadoDesde === null || revision !== revisionConexion) return noDisponible();
+            console.error('Error al consultar los destinatarios de WhatsApp:', error);
+            return { error: { estado: 'error', detalle: detalleError } };
         }
     }
 
@@ -106,18 +97,21 @@ function conectarWhatsApp(client, now) {
                 console.error('Error al iniciar WhatsApp:', error);
             }
         },
-        buscar(nombre) {
-            const buscado = normalizarNombre(nombre);
-            return buscarChats(chat => normalizarNombre(chat.name) === buscado);
+        buscar(buscado) {
+            return consultarDestinatarios(() => buscarDestinatarios(client, buscado),
+                'No se pudieron consultar los destinatarios de WhatsApp. Volvé a intentar.');
         },
         async resolverYo() {
-            const { candidatos, error } = await buscarChats(chat => chat.isGroup && chat.name === 'Yo');
+            const { grupos, error } = await consultarDestinatarios(async () => {
+                const chats = await client.getChats();
+                return { grupos: chats.filter(chat => chat.isGroup && chat.name === 'Yo' && typeof chat.id?._serialized === 'string') };
+            }, 'No se pudieron consultar los chats de WhatsApp. Volvé a intentar.');
             if (error) {
                 if (error.estado === 'desconectado') error.detalle = avisoDesconexion;
                 return { error };
             }
-            if (candidatos.length === 1) return { id: candidatos[0].id };
-            const detalle = candidatos.length === 0
+            if (grupos.length === 1) return { id: grupos[0].id._serialized };
+            const detalle = grupos.length === 0
                 ? 'No se encontró el grupo con el nombre exacto “Yo”.'
                 : 'Hay más de un grupo con el nombre exacto “Yo”.';
             return { error: { estado: 'error', detalle } };
@@ -205,18 +199,21 @@ async function iniciarPanel({
     }
     app.post('/api/destinatarios', express.json(), async (req, res) => {
         const { nombre, id } = req.body ?? {};
-        if (typeof nombre !== 'string' || !nombre.trim() || (id !== undefined && typeof id !== 'string')) {
+        const buscado = normalizarNombre(nombre);
+        if (!buscado || (id !== undefined && typeof id !== 'string')) {
             return res.status(400).json({ error: 'Escribí el nombre del grupo o contacto.' });
         }
-        const { candidatos, error } = await whatsapp.buscar(nombre);
+        const { candidatos, exacta, error } = await whatsapp.buscar(buscado);
         if (error) return res.status(503).json({ error: error.detalle });
-        if (!candidatos.length) {
-            return res.status(404).json({ error: 'No se encontró ningún grupo o contacto con ese nombre.' });
+        if (id === undefined) {
+            if (!candidatos.length) {
+                return res.status(404).json({ error: 'No se encontró ningún grupo o contacto con ese nombre.' });
+            }
+            if (!exacta || candidatos.length > 1) return res.json({ candidatos, exacta });
         }
-        if (id === undefined && candidatos.length > 1) return res.json({ candidatos });
 
-        const elegido = id === undefined ? candidatos[0] : candidatos.find(chat => chat.id === id);
-        if (!elegido) return res.status(409).json({ error: 'Ese chat ya no coincide. Buscá el nombre de nuevo.' });
+        const elegido = id === undefined ? candidatos[0] : candidatos.find(candidato => candidato.id === id);
+        if (!elegido) return res.status(409).json({ error: 'Ese destinatario ya no coincide. Buscá el nombre de nuevo.' });
         const destinatario = { id: elegido.id, nombre: elegido.nombre, tipo: elegido.tipo };
         agenda.confirmarDestinatario(destinatario);
         res.json({ destinatario });
@@ -244,24 +241,39 @@ async function iniciarPanel({
         res.status(201).json({ mensaje: agenda.agregar(texto, programadoPara, res.locals.destinatario) });
     });
     app.post('/api/repetitivos', express.json(), validarMensaje, (req, res) => {
-        const { texto, intervalo, inicio, fin } = req.body;
+        const { texto, intervalo, inicio, fin, enviarAlInicio = false } = req.body;
         if (!Number.isSafeInteger(intervalo) || intervalo <= 0) {
             return res.status(400).json({ error: 'El intervalo debe ser un número entero mayor que cero.' });
+        }
+        if (typeof enviarAlInicio !== 'boolean') {
+            return res.status(400).json({ error: 'La opción de enviar al iniciar la franja es inválida.' });
         }
         const duracion = minutosDelDia(fin) - minutosDelDia(inicio);
         if (!(duracion > 0)) {
             return res.status(400).json({ error: 'Elegí una hora de inicio y una de fin posterior en el mismo día.' });
         }
-        if (intervalo > duracion) {
-            return res.status(400).json({ error: 'El intervalo no puede superar la duración de la franja. Elegí un intervalo más corto o ampliá la franja.' });
+        if (!enviarAlInicio && intervalo > duracion) {
+            return res.status(400).json({ error: 'El intervalo no puede superar la duración de la franja si el primer envío espera un intervalo. No entraría ningún envío.' });
         }
-        const regla = agenda.agregarRegla(texto, { intervalo, inicio, fin }, res.locals.destinatario);
+        const regla = agenda.agregarRegla(texto, { intervalo, inicio, fin, enviarAlInicio }, res.locals.destinatario);
         res.status(201).json({ regla });
+    });
+    app.post('/api/repetitivos/detener-todos', (_req, res) => {
+        res.json({ ids: agenda.detenerTodas() });
     });
     app.post('/api/repetitivos/:id/detener', (req, res) => {
         const id = Number(req.params.id);
         const regla = esId(id) && agenda.detenerRegla(id);
         if (!regla) return res.status(404).json({ error: 'No se encontró esa programación repetitiva.' });
+        res.json({ regla });
+    });
+    app.post('/api/repetitivos/:id/reanudar', (req, res) => {
+        const id = Number(req.params.id);
+        const regla = esId(id) && agenda.reanudarRegla(id);
+        if (!regla) return res.status(404).json({ error: 'No se encontró esa programación repetitiva.' });
+        if (regla.proximoEnvio === null) {
+            return res.status(409).json({ error: 'La regla no tiene horarios de envío válidos.' });
+        }
         res.json({ regla });
     });
     app.use(express.static(path.join(__dirname, 'dist')));
