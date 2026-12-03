@@ -47,6 +47,14 @@ Por ejemplo, con una franja de **14:20 a 15:00** y un intervalo de **20 minutos*
 
 Cada regla muestra el próximo turno, la cuenta regresiva y el total de envíos confirmados. Usá **Detener** para cancelar los turnos siguientes. Si ya hay un envío en curso, todavía puede completarse y sumarse al contador.
 
+Usá **Reiniciar intervalo** en una regla activa durante su franja para contar un intervalo completo desde ese momento. Por ejemplo, si el intervalo es de 20 minutos y lo reiniciás a las 14:15, los próximos turnos serán a las 14:35 y las 14:55, siempre que entren en la franja. El botón solo reprograma los turnos de esa regla y queda deshabilitado mientras su envío está en curso. Al día siguiente, la regla vuelve a su horario habitual.
+
+Para automatizarlo en una regla, marcá **Reiniciar intervalo al recibir una foto de seguimiento** al crearla o desde su tarjeta. **Minutos para aceptar una foto sin IA** empieza en 5, con el intervalo de la regla como máximo. Usá 0 para desactivar la respuesta rápida. La ventana empieza cuando WhatsApp confirma el recordatorio e incluye el último instante del plazo. La primera foto que responde a un recordatorio pendiente dentro de esa ventana reinicia el intervalo desde su recepción, sin IA.
+
+Durante la franja activa, el panel agrupa archivos del mismo chat y remitente durante 15 segundos desde el primero. Cada lote nuevo con un video o al menos tres fotos distintas reinicia el intervalo desde el primer archivo. Si el recordatorio ya fue respondido o pasó la ventana rápida, Gemma analiza la primera foto de los lotes de una o dos fotos con una sola petición. Si la valida, reinicia el intervalo desde la hora del primer archivo. Si la rechaza o falla, se conserva el próximo recordatorio. La tarjeta muestra el motivo del último resultado.
+
+El clasificador usa `CLOUDFLARE_ACCOUNT_ID`, `CLOUDFLARE_API_TOKEN` y `CLOUDFLARE_VISION_MODEL` del entorno o de `.env`. Podés probarlo con una imagen local usando `node probar-vision.cjs "C:\ruta\foto.jpg"`.
+
 ### Eliminar filas y vaciar listas
 
 - Usá la **×** de una fila para eliminarla o el **ícono del tacho** para vaciar esa lista. Ambas acciones piden confirmación.

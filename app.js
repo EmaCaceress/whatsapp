@@ -2,13 +2,18 @@ const { mkdirSync } = require('node:fs');
 const { createServer } = require('node:http');
 const path = require('node:path');
 const express = require('express');
-const { Client, LocalAuth, WAState } = require('whatsapp-web.js');
+const { Client, LocalAuth, MessageTypes, WAState } = require('whatsapp-web.js');
 const qrcode = require('qrcode-terminal');
 const { openAgenda, avisoDesconexion } = require('./agenda');
-const { buscarDestinatarios, normalizarNombre } = require('./destinatarios');
-const { minutosDelDia, parsearHorario } = require('./horario.mjs');
+const { cargarEntornoVision, clasificarFoto, ErrorVision, ErrorVisionTruncada } = require('./clasificador-vision.cjs');
+const { buscarDestinatarios, idPersonal, normalizarNombre } = require('./destinatarios');
+const {
+    ALMUERZO_PREDETERMINADO, ERROR_HORARIO_ALMUERZO, ERROR_MINUTOS_FOTO, horarioAlmuerzoValido,
+    MINUTOS_FOTO_PREDETERMINADOS, minutosDelDia, minutosFotoValidos, parsearHorario,
+} = require('./horario.mjs');
 
 const esId = id => Number.isSafeInteger(id) && id > 0;
+const DURACION_LOTE = 15_000;
 
 function conectarWhatsApp(client, now) {
     let conexion = 'Conectando con WhatsApp…';
@@ -116,11 +121,12 @@ function conectarWhatsApp(client, now) {
                 : 'Hay más de un grupo con el nombre exacto “Yo”.';
             return { error: { estado: 'error', detalle } };
         },
-        async enviar(id, texto, horario) {
+        async enviar(id, texto, horario, duranteAlmuerzo) {
             try {
                 if (!await estaConectado() || (horario !== undefined && conectadoDesde > horario)) {
                     return { estado: 'desconectado', detalle: avisoDesconexion };
                 }
+                if (duranteAlmuerzo?.()) return { estado: 'omitido' };
                 const mensaje = await client.sendMessage(id, texto, { waitUntilMsgSent: true });
                 if (!mensaje) {
                     return { estado: 'error', detalle: 'WhatsApp no devolvió una confirmación del envío.' };
@@ -137,6 +143,109 @@ function conectarWhatsApp(client, now) {
     };
 }
 
+function escucharSeguimiento(client, agenda, now, clasificar) {
+    const lotes = new Map();
+    let cerrado = false;
+
+    async function analizarLote(lote) {
+        if (!lote.primeraFoto || !agenda.seguimientoVigente(lote)) return;
+
+        let resultado;
+        let imagen;
+        try {
+            imagen = await lote.primeraFoto.downloadMedia();
+        } catch {
+            // La descarga puede fallar si WhatsApp ya no tiene acceso al adjunto.
+        }
+        if (cerrado || !agenda.seguimientoVigente(lote)) return;
+        if (!imagen) {
+            resultado = { motivo: 'No se pudo descargar la foto de WhatsApp.' };
+        } else {
+            try {
+                resultado = await clasificar(imagen);
+                if (resultado.cuenta === true) resultado = { ...resultado, motivo: `Foto validada por IA. ${resultado.motivo}` };
+            } catch (error) {
+                if (error instanceof ErrorVisionTruncada) console.warn('Análisis fallido.', error.message);
+                resultado = { motivo: error instanceof ErrorVision ? error.message : 'No se pudo clasificar la foto.' };
+            }
+        }
+        if (!cerrado) agenda.resolverSeguimiento(lote, resultado);
+    }
+
+    function cerrarLote(clave, lote) {
+        lotes.delete(clave);
+        if (!lote.reglas.length) return;
+        void analizarLote(lote).catch(() => console.error('No se pudo procesar el seguimiento por foto.'));
+    }
+
+    function aceptar(lote, reglas, motivo, medio = lote) {
+        if (!reglas.length) return;
+        const { id, recibidaEn } = medio;
+        const reiniciadas = agenda.resolverSeguimiento({ id, recibidaEn, reglas }, { cuenta: true, motivo });
+        for (const id of reiniciadas) lote.aceptadas.add(id);
+        lote.reglas = lote.reglas.filter(({ id }) => !lote.aceptadas.has(id));
+    }
+
+    function registrarMensaje(mensaje) {
+        const id = mensaje.id?._serialized;
+        const esFoto = mensaje.type === MessageTypes.IMAGE;
+        if (mensaje.fromMe || mensaje.id?.fromMe || !id || typeof mensaje.from !== 'string'
+            || (!esFoto && mensaje.type !== MessageTypes.VIDEO)) return;
+
+        const recibidaEn = now();
+        const clave = JSON.stringify([mensaje.from, mensaje.author ?? mensaje.from]);
+        const reglas = agenda.registrarMedio(id, mensaje.from, mensaje.author ?? null, recibidaEn, esFoto);
+        if (!reglas?.length) return;
+
+        let lote = lotes.get(clave);
+        if (lote && recibidaEn >= lote.cierre) {
+            cerrarLote(clave, lote);
+            lote = undefined;
+        }
+        if (!lote) {
+            lote = {
+                id, recibidaEn, cierre: recibidaEn + DURACION_LOTE, reglas,
+                primeraFoto: esFoto ? mensaje : null, fotos: 0, aceptadas: new Set(),
+            };
+            lotes.set(clave, lote);
+        }
+
+        if (esFoto) {
+            lote.fotos += 1;
+            const rapidas = reglas.filter(regla => regla.rapida && !lote.aceptadas.has(regla.id));
+            aceptar(lote, rapidas, 'Respuesta rápida', { id, recibidaEn });
+        }
+        if (!esFoto || lote.fotos === 3) {
+            const vigentes = new Map(reglas.map(regla => [regla.id, regla.versionHorario]));
+            const correspondientes = lote.reglas.filter(regla => vigentes.get(regla.id) === regla.versionHorario);
+            aceptar(lote, correspondientes, esFoto ? 'Lote de 3 fotos' : 'Video recibido');
+        }
+    }
+
+    function recibir(mensaje) {
+        try {
+            registrarMensaje(mensaje);
+        } catch {
+            console.error('No se pudo procesar el seguimiento por foto.');
+        }
+    }
+
+    client.on('message', recibir);
+    return {
+        cerrarVencidos() {
+            const ahora = now();
+            for (const [clave, lote] of lotes) {
+                if (ahora >= lote.cierre) cerrarLote(clave, lote);
+            }
+        },
+        cerrar() {
+            cerrado = true;
+            client.off('message', recibir);
+            lotes.clear();
+        },
+    };
+}
+
 async function iniciarPanel({
     client,
     databasePath = path.join(__dirname, '.data', 'agenda.sqlite'),
@@ -144,6 +253,7 @@ async function iniciarPanel({
     port = 3000,
     now = Date.now,
     pollInterval = 1000,
+    clasificar = clasificarFoto,
 }) {
     const app = express();
     const server = createServer(app);
@@ -165,6 +275,7 @@ async function iniciarPanel({
         throw error;
     }
     const whatsapp = conectarWhatsApp(client, now);
+    const seguimiento = escucharSeguimiento(client, agenda, now, clasificar);
     app.disable('x-powered-by');
     app.use('/api', (_req, res, next) => {
         res.set('Cache-Control', 'no-store');
@@ -241,22 +352,62 @@ async function iniciarPanel({
         res.status(201).json({ mensaje: agenda.agregar(texto, programadoPara, res.locals.destinatario) });
     });
     app.post('/api/repetitivos', express.json(), validarMensaje, (req, res) => {
-        const { texto, intervalo, inicio, fin, enviarAlInicio = false } = req.body;
+        const {
+            texto, intervalo, inicio, fin, enviarAlInicio = false, reiniciarConFoto = false, remitenteId = null,
+            minutosFotoSinIA,
+            pausarPorAlmuerzo = false, inicioAlmuerzo = ALMUERZO_PREDETERMINADO.inicioAlmuerzo,
+            finAlmuerzo = ALMUERZO_PREDETERMINADO.finAlmuerzo,
+        } = req.body;
         if (!Number.isSafeInteger(intervalo) || intervalo <= 0) {
             return res.status(400).json({ error: 'El intervalo debe ser un número entero mayor que cero.' });
         }
+        const ventana = minutosFotoSinIA === undefined ? Math.min(MINUTOS_FOTO_PREDETERMINADOS, intervalo) : minutosFotoSinIA;
         if (typeof enviarAlInicio !== 'boolean') {
             return res.status(400).json({ error: 'La opción de enviar al iniciar la franja es inválida.' });
         }
-        const duracion = minutosDelDia(fin) - minutosDelDia(inicio);
+        if (typeof reiniciarConFoto !== 'boolean') {
+            return res.status(400).json({ error: 'La opción de reiniciar el intervalo con una foto es inválida.' });
+        }
+        if (!minutosFotoValidos(ventana, intervalo)) {
+            return res.status(400).json({ error: ERROR_MINUTOS_FOTO });
+        }
+        if (typeof pausarPorAlmuerzo !== 'boolean') {
+            return res.status(400).json({ error: 'La opción de pausar durante el almuerzo es inválida.' });
+        }
+        if (!horarioAlmuerzoValido(inicioAlmuerzo, finAlmuerzo)) {
+            return res.status(400).json({ error: ERROR_HORARIO_ALMUERZO });
+        }
+        const destinatario = res.locals.destinatario;
+        if (remitenteId !== null && (destinatario.tipo !== 'grupo' || !idPersonal(remitenteId))) {
+            return res.status(400).json({ error: 'El ID del remitente de grupo es inválido.' });
+        }
+        const apertura = minutosDelDia(inicio);
+        const cierre = minutosDelDia(fin);
+        const duracion = cierre - apertura;
         if (!(duracion > 0)) {
             return res.status(400).json({ error: 'Elegí una hora de inicio y una de fin posterior en el mismo día.' });
         }
-        if (!enviarAlInicio && intervalo > duracion) {
+        const finDePausa = minutosDelDia(finAlmuerzo);
+        const reanudaTrasAlmuerzo = pausarPorAlmuerzo && apertura <= finDePausa && finDePausa <= cierre;
+        if (!enviarAlInicio && !reanudaTrasAlmuerzo && intervalo > duracion) {
             return res.status(400).json({ error: 'El intervalo no puede superar la duración de la franja si el primer envío espera un intervalo. No entraría ningún envío.' });
         }
-        const regla = agenda.agregarRegla(texto, { intervalo, inicio, fin, enviarAlInicio }, res.locals.destinatario);
+        const regla = agenda.agregarRegla(texto, {
+            intervalo, inicio, fin, enviarAlInicio, reiniciarConFoto, minutosFotoSinIA: ventana, remitenteId,
+            pausarPorAlmuerzo, inicioAlmuerzo, finAlmuerzo,
+        }, destinatario);
         res.status(201).json({ regla });
+    });
+    app.patch('/api/repetitivos/:id/reinicio-con-foto', express.json(), (req, res) => {
+        const id = Number(req.params.id);
+        const { habilitado, minutosFotoSinIA } = req.body ?? {};
+        if (typeof habilitado !== 'boolean') {
+            return res.status(400).json({ error: 'La opción de reiniciar el intervalo con una foto es inválida.' });
+        }
+        const regla = esId(id) && agenda.configurarReinicioConFoto(id, habilitado, minutosFotoSinIA);
+        if (!regla) return res.status(404).json({ error: 'No se encontró esa programación repetitiva.' });
+        if (regla.error) return res.status(400).json(regla);
+        res.json({ regla });
     });
     app.post('/api/repetitivos/detener-todos', (_req, res) => {
         res.json({ ids: agenda.detenerTodas() });
@@ -276,6 +427,13 @@ async function iniciarPanel({
         }
         res.json({ regla });
     });
+    app.post('/api/repetitivos/:id/reiniciar-intervalo', (req, res) => {
+        const id = Number(req.params.id);
+        const resultado = esId(id) && agenda.reiniciarIntervalo(id);
+        if (!resultado) return res.status(404).json({ error: 'No se encontró esa programación repetitiva.' });
+        if (resultado.error) return res.status(409).json(resultado);
+        res.json(resultado);
+    });
     app.use(express.static(path.join(__dirname, 'dist')));
     app.use((error, req, res, _next) => {
         if (error.status === 400 || error.status === 413) {
@@ -288,16 +446,19 @@ async function iniciarPanel({
 
     let revision;
     const timer = setInterval(() => {
-        if (revision) return;
-        revision = agenda.procesar(whatsapp)
-            .catch(error => console.error('Error al revisar la agenda:', error))
-            .finally(() => { revision = null; });
+        if (!revision) {
+            revision = agenda.procesar(whatsapp)
+                .catch(error => console.error('Error al revisar la agenda:', error))
+                .finally(() => { revision = null; });
+        }
+        seguimiento.cerrarVencidos();
     }, pollInterval);
     void whatsapp.iniciar();
 
     return {
         server,
         async cerrar() {
+            seguimiento.cerrar();
             clearInterval(timer);
             await new Promise((resolve, reject) => server.close(error => error ? reject(error) : resolve()));
             await revision;
@@ -308,6 +469,7 @@ async function iniciarPanel({
 }
 
 if (require.main === module) {
+    cargarEntornoVision();
     const client = new Client({
         authStrategy: new LocalAuth({
             dataPath: path.join(process.env.LOCALAPPDATA, 'WWebJS', 'avisos'),

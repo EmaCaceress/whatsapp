@@ -7,12 +7,14 @@ const { setTimeout: esperar } = require('node:timers/promises');
 const assert = require('node:assert/strict');
 const { test } = require('node:test');
 const { iniciarPanel } = require('../app');
+const { clasificarFoto } = require('../clasificador-vision.cjs');
 
 const inicio = Date.parse('2030-01-01T00:00:00-03:00');
 const turno = minutos => inicio + minutos * 60_000;
 const yo = { id: { _serialized: '123@g.us' }, name: 'Yo', isGroup: true };
 const tecnicos = { id: { _serialized: '456@g.us' }, name: 'Técnicos', isGroup: true };
 const contacto = { id: { _serialized: '789@c.us' }, name: 'Técnicos', isGroup: false };
+const fotoSimulada = { mimetype: 'image/jpeg', data: '/9j/2Q==' };
 
 class WhatsAppSimulado extends EventEmitter {
     constructor(enviar = async () => ({ id: 'confirmado' }), chats = [yo, tecnicos], contactos = []) {
@@ -52,9 +54,16 @@ class WhatsAppSimulado extends EventEmitter {
         this.estado = estado;
         this.emit('change_state', estado);
     }
+
+    recibirFoto(id, cambios = {}) {
+        this.emit('message', {
+            id: { _serialized: id }, type: 'image', from: yo.id._serialized, fromMe: false,
+            author: contacto.id._serialized, downloadMedia: async () => fotoSimulada, ...cambios,
+        });
+    }
 }
 
-async function montar(t, client, preparar) {
+async function montar(t, client, preparar, clasificar) {
     const carpeta = mkdtempSync(path.join(os.tmpdir(), 'agenda-whatsapp-'));
     const databasePath = path.join(carpeta, 'agenda.sqlite');
     let panel;
@@ -68,7 +77,7 @@ async function montar(t, client, preparar) {
 
     async function iniciar() {
         panel = await iniciarPanel({
-            client, databasePath, port: 0, now: () => instante, pollInterval: 15,
+            client, databasePath, port: 0, now: () => instante, pollInterval: 15, clasificar,
         });
     }
     preparar?.(databasePath);
@@ -86,8 +95,8 @@ async function montar(t, client, preparar) {
 
     return {
         databasePath,
-        avanzar(minuto) {
-            instante = turno(minuto);
+        avanzar(minuto, milisegundos = 0) {
+            instante = turno(minuto) + milisegundos;
         },
         async detener() {
             await panel.cerrar();
@@ -110,6 +119,12 @@ async function montar(t, client, preparar) {
         },
         reanudarRegla(id) {
             return solicitar(`/repetitivos/${id}/reanudar`, {});
+        },
+        reiniciarIntervalo(id) {
+            return solicitar(`/repetitivos/${id}/reiniciar-intervalo`, {});
+        },
+        configurarReinicioConFoto(id, habilitado, minutosFotoSinIA) {
+            return solicitar(`/repetitivos/${id}/reinicio-con-foto`, { habilitado, minutosFotoSinIA }, 'PATCH');
         },
         detenerTodas() {
             return solicitar('/repetitivos/detener-todos', {});
@@ -549,6 +564,135 @@ test('reanuda la misma regla a las 14:45 para el turno de las 15:00 después de 
     assert.equal((await control.agenda()).repetitivos[1].proximoEnvio, turno(1440 + 860));
 });
 
+test('reinicia a las 14:15, cancela el turno de las 14:20 y conserva el ritmo tras reiniciar el panel', async t => {
+    const llamadas = [];
+    const control = await montar(t, new WhatsAppSimulado(async (id, texto) => {
+        llamadas.push([id, texto]);
+        return { id: 'confirmado' };
+    }));
+    await control.buscar('Yo');
+    const campos = { inicio: '13:40' };
+    const { regla } = (await control.repetir('Pedir foto', campos)).datos;
+    const { regla: otra } = (await control.repetir('Otra regla', campos)).datos;
+    const reglas = async () => (await control.agenda()).repetitivos;
+    const porId = async id => (await reglas()).find(regla => regla.id === id);
+    assert.equal((await control.reiniciarIntervalo(regla.id)).status, 409);
+    assert.equal((await control.reiniciarIntervalo(999)).status, 404);
+
+    control.avanzar(840);
+    await hasta(async () => (await reglas()).every(({ enviados }) => enviados === 1));
+    const anterior = await porId(regla.id);
+    const otraAntes = await porId(otra.id);
+    assert.equal(anterior.proximoEnvio, turno(860));
+    assert.equal(otraAntes.proximoEnvio, turno(860));
+    control.avanzar(855);
+    const esperada = { ...anterior, reiniciadoEn: turno(855), proximoEnvio: turno(875) };
+    assert.deepEqual(await control.reiniciarIntervalo(regla.id), { status: 200, datos: { regla: esperada } });
+    assert.deepEqual(await porId(otra.id), otraAntes);
+    assert.deepEqual(llamadas, [[yo.id._serialized, 'Pedir foto'], [yo.id._serialized, 'Otra regla']]);
+
+    await control.detener();
+    control.avanzar(858);
+    await control.iniciar();
+    assert.deepEqual(await porId(regla.id), esperada);
+
+    for (const [minuto, id, texto, total, proximo] of [
+        [860, otra.id, 'Otra regla', 2, 880],
+        [875, regla.id, 'Pedir foto', 2, 895],
+        [880, otra.id, 'Otra regla', 3, 900],
+        [895, regla.id, 'Pedir foto', 3, 1440 + 840],
+    ]) {
+        const llamadasAntes = llamadas.length;
+        control.avanzar(minuto);
+        const actual = await hasta(async () => {
+            const item = await porId(id);
+            return item.enviados === total && item;
+        });
+        assert.equal(actual.proximoEnvio, turno(proximo));
+        assert.deepEqual(llamadas.slice(llamadasAntes), [[yo.id._serialized, texto]]);
+    }
+});
+
+test('el turno reiniciado puede coincidir con el cierre, y si lo supera usa el horario habitual del día siguiente', async t => {
+    const llamadas = [];
+    const control = await montar(t, new WhatsAppSimulado(async (_id, texto) => {
+        llamadas.push(texto);
+        return { id: 'confirmado' };
+    }));
+    await control.buscar('Yo');
+    const campos = { inicio: '14:30' };
+    const { regla: exacta } = (await control.repetir('Cae al cierre', { ...campos, enviarAlInicio: true })).datos;
+    const { regla: excedida } = (await control.repetir('Supera el cierre', campos)).datos;
+    const reglas = async () => (await control.agenda()).repetitivos;
+
+    control.avanzar(870);
+    await hasta(() => llamadas.length === 1);
+    control.avanzar(880);
+    assert.equal((await control.reiniciarIntervalo(exacta.id)).datos.regla.proximoEnvio, turno(900));
+    control.avanzar(880, 1);
+    assert.equal((await control.reiniciarIntervalo(excedida.id)).datos.regla.proximoEnvio, turno(1440 + 890));
+    control.avanzar(890);
+    await esperar(35);
+    assert.deepEqual(llamadas, ['Cae al cierre']);
+    control.avanzar(900);
+    await hasta(async () => (await reglas()).some(({ enviados }) => enviados === 2));
+    assert.deepEqual(llamadas, ['Cae al cierre', 'Cae al cierre']);
+    assert.deepEqual((await reglas()).map(({ proximoEnvio, enviados }) => [proximoEnvio, enviados]), [
+        [turno(1440 + 890), 0], [turno(1440 + 870), 2],
+    ]);
+    control.avanzar(900, 1);
+    assert.equal((await control.reiniciarIntervalo(exacta.id)).status, 409);
+    control.avanzar(1440 + 870);
+    await hasta(() => llamadas.length === 3);
+    control.avanzar(1440 + 890);
+    await hasta(() => llamadas.length === 5);
+    assert.deepEqual(llamadas.slice(2), ['Cae al cierre', 'Cae al cierre', 'Supera el cierre']);
+});
+
+test('invalida un turno ya leído por el planificador y bloquea el reinicio de una regla que está enviando', async t => {
+    const llamadas = [];
+    const enCurso = Promise.withResolvers();
+    const control = await montar(t, new WhatsAppSimulado(async (_id, texto) => {
+        llamadas.push(texto);
+        if (texto === 'En curso') await enCurso.promise;
+        return { id: 'confirmado' };
+    }));
+
+    try {
+        await control.buscar('Yo');
+        const campos = { inicio: '13:40' };
+        const { regla: primera } = (await control.repetir('En curso', campos)).datos;
+        const { regla: segunda } = (await control.repetir('En cola', campos)).datos;
+        control.avanzar(840);
+        await hasta(() => llamadas.length === 1);
+        assert.equal((await control.reiniciarIntervalo(primera.id)).status, 409);
+        await control.detenerRegla(primera.id);
+        await control.reanudarRegla(primera.id);
+        assert.equal((await control.agenda()).repetitivoEnCurso, primera.id);
+        assert.equal((await control.reiniciarIntervalo(primera.id)).status, 409);
+        await control.detenerRegla(primera.id);
+
+        control.avanzar(840, 59_500);
+        const respuesta = await control.reiniciarIntervalo(segunda.id);
+        assert.equal(respuesta.status, 200);
+        assert.equal(respuesta.datos.regla.proximoEnvio, turno(860) + 59_500);
+        enCurso.resolve();
+        await hasta(async () => (await control.agenda()).repetitivoEnCurso === null);
+        assert.deepEqual(llamadas, ['En curso']);
+        assert.equal((await control.reiniciarIntervalo(primera.id)).status, 409);
+
+        control.avanzar(861);
+        const actual = await hasta(async () => {
+            const [regla] = (await control.agenda()).repetitivos;
+            return regla.enviados === 1 && regla;
+        });
+        assert.equal(actual.proximoEnvio, turno(880) + 59_500);
+        assert.deepEqual(llamadas, ['En curso', 'En cola']);
+    } finally {
+        enCurso.resolve();
+    }
+});
+
 test('salta intervalos durante desconexiones y apagados, y conserva el contador ante un fallo', async t => {
     const llamadas = [];
     const client = new WhatsAppSimulado(async (_id, texto) => {
@@ -727,6 +871,15 @@ test('recalcula reglas anteriores al arrancar y conserva su progreso', async t =
     const db = new DatabaseSync(control.databasePath);
     try {
         db.exec('ALTER TABLE repetitivos DROP COLUMN enviarAlInicio');
+        db.exec('ALTER TABLE repetitivos DROP COLUMN reiniciadoEn');
+        db.exec('DROP INDEX repetitivos_seguimiento');
+        db.exec('ALTER TABLE repetitivos DROP COLUMN reiniciarConFoto');
+        db.exec('ALTER TABLE repetitivos DROP COLUMN minutosFotoSinIA');
+        db.exec('ALTER TABLE repetitivos DROP COLUMN ultimoEnvioEn');
+        db.exec('ALTER TABLE repetitivos DROP COLUMN reinicioAutomaticoEn');
+        db.exec('ALTER TABLE repetitivos DROP COLUMN pausarPorAlmuerzo');
+        db.exec('ALTER TABLE repetitivos DROP COLUMN inicioAlmuerzo');
+        db.exec('ALTER TABLE repetitivos DROP COLUMN finAlmuerzo');
         const actualizar = db.prepare('UPDATE repetitivos SET proximoEnvio = ?, enviados = ? WHERE texto = ?');
         actualizar.run(turno(860), 3, 'Inicio antiguo');
         actualizar.run(turno(900), 4, 'Primer turno procesado');
@@ -739,6 +892,9 @@ test('recalcula reglas anteriores al arrancar y conserva su progreso', async t =
 
     control.avanzar(855);
     await control.iniciar();
+    assert.ok((await control.agenda()).repetitivos.every(regla => regla.reiniciarConFoto === 0 && regla.minutosFotoSinIA === 5));
+    assert.ok((await control.agenda()).repetitivos.every(regla =>
+        regla.pausarPorAlmuerzo === 0 && regla.inicioAlmuerzo === '12:00' && regla.finAlmuerzo === '13:00'));
     assert.deepEqual((await control.agenda()).repetitivos.map(r => [r.estado, r.proximoEnvio, r.enviados, r.enviarAlInicio]), [
         ['sin_horario', null, 1, 0], ['activo', turno(1440 + 880), 5, 0],
         ['activo', turno(900), 4, 0], ['activo', turno(880), 3, 0],
@@ -746,6 +902,866 @@ test('recalcula reglas anteriores al arrancar y conserva su progreso', async t =
     control.avanzar(880);
     await hasta(async () => (await control.agenda()).repetitivos.some(r => r.texto === 'Inicio antiguo' && r.enviados === 4));
     assert.deepEqual(llamadas, ['Inicio antiguo']);
+});
+
+const franjaFotos = { inicio: '14:00', fin: '15:00', reiniciarConFoto: true };
+const fotoValida = { cuenta: true, motivo: 'Selfie del técnico en la calle.' };
+const medicion = { cuenta: false, motivo: 'Solo se ve la lectura del medidor.' };
+
+function workersSimulado(resultado = fotoValida) {
+    const peticiones = [];
+    return {
+        peticiones,
+        clasificar: (imagen, ajustes) => clasificarFoto(imagen, {
+            ...ajustes,
+            env: {
+                CLOUDFLARE_ACCOUNT_ID: 'cuenta-simulada', CLOUDFLARE_API_TOKEN: 'token-simulado',
+                CLOUDFLARE_VISION_MODEL: '@cf/google/gemma-4-26b-a4b-it',
+            },
+            fetchImpl: async (_url, { body }) => {
+                peticiones.push(JSON.parse(body).messages[0].content[1].image_url.url);
+                const salida = await (typeof resultado === 'function' ? resultado(peticiones.length) : resultado);
+                return Response.json({ choices: [{ message: { content: JSON.stringify(salida) } }] });
+            },
+        }),
+    };
+}
+
+async function montarSeguimiento(t, resultado, campos = {}) {
+    const client = new WhatsAppSimulado();
+    const workers = workersSimulado(resultado);
+    const control = await montar(t, client, null, workers.clasificar);
+    const actual = async () => (await control.agenda()).repetitivos[0];
+    control.avanzar(839);
+    assert.equal((await control.buscar('Yo')).status, 200);
+    const alta = await control.repetir('Pedir foto', { ...franjaFotos, enviarAlInicio: true, ...campos });
+    assert.equal(alta.status, 201);
+    if (campos.enviarAlInicio !== false) {
+        assert.equal(alta.datos.regla.proximoEnvio, turno(840));
+        control.avanzar(840);
+        await hasta(async () => (await actual()).enviados === 1);
+    }
+    return { client, control, actual, peticiones: workers.peticiones };
+}
+
+test('acepta fotos a los minutos 4 y 5 y consulta a Gemma en el minuto 7', async t => {
+    for (const caso of [
+        { minuto: 4, siguiente: 864, estado: 'reiniciado', motivo: /Respuesta rápida/, llamadas: 0 },
+        { minuto: 5, siguiente: 865, estado: 'reiniciado', motivo: /Respuesta rápida/, llamadas: 0 },
+        { minuto: 7, siguiente: 867, estado: 'reiniciado', motivo: /Foto validada por IA/, llamadas: 1 },
+        { minuto: 7, siguiente: 860, estado: 'mantenido', motivo: /medidor/, llamadas: 1, resultado: medicion },
+    ]) {
+        await t.test(`minuto ${caso.minuto}, ${caso.estado}`, async t => {
+            const { client, control, actual, peticiones } = await montarSeguimiento(t, caso.resultado);
+            assert.equal((await actual()).proximoEnvio, turno(860));
+            control.avanzar(840 + caso.minuto);
+            client.recibirFoto('respuesta');
+            if (caso.llamadas) {
+                assert.equal((await actual()).proximoEnvio, turno(860));
+                assert.equal(peticiones.length, 0);
+                control.avanzar(840 + caso.minuto, 15_000);
+            }
+            const regla = await hasta(async () => {
+                const regla = await actual();
+                return regla.resultadoFoto && regla;
+            });
+            assert.equal(regla.resultadoFoto.estado, caso.estado);
+            assert.match(regla.resultadoFoto.motivo, caso.motivo);
+            assert.equal(regla.proximoEnvio, turno(caso.siguiente));
+            assert.equal(regla.enviados, 1);
+            assert.equal(peticiones.length, caso.llamadas);
+        });
+    }
+});
+
+test('sin respuesta el segundo recordatorio abre una nueva ventana rápida con cero consultas', async t => {
+    const { client, control, actual, peticiones } = await montarSeguimiento(t);
+    control.avanzar(860);
+    const regla = await hasta(async () => {
+        const regla = await actual();
+        return regla.enviados === 2 && regla;
+    });
+    assert.equal(regla.proximoEnvio, turno(880));
+    assert.equal(regla.resultadoFoto, null);
+    assert.deepEqual(peticiones, []);
+    control.avanzar(864);
+    client.recibirFoto('del-segundo-recordatorio');
+    assert.equal((await actual()).proximoEnvio, turno(884));
+    assert.equal((await actual()).enviados, 2);
+    assert.equal((await actual()).resultadoFoto.motivo, 'Respuesta rápida');
+    assert.deepEqual(peticiones, []);
+});
+
+test('abre la ventana al confirmar el envío y la conserva al recargar', async t => {
+    const confirmacion = Promise.withResolvers();
+    const client = new WhatsAppSimulado(() => confirmacion.promise);
+    const workers = workersSimulado();
+    const control = await montar(t, client, null, workers.clasificar);
+    const actual = async () => (await control.agenda()).repetitivos[0];
+    try {
+        control.avanzar(839);
+        await control.buscar('Yo');
+        await control.repetir('Pedir foto', { ...franjaFotos, enviarAlInicio: true });
+        control.avanzar(840);
+        await hasta(async () => (await actual()).estado === 'enviando');
+        control.avanzar(842, 1_000);
+        confirmacion.resolve({ id: 'enviado' });
+        await hasta(async () => (await actual()).enviados === 1);
+        assert.equal((await actual()).proximoEnvio, turno(862) + 1_000);
+        await control.detener();
+        await control.iniciar();
+        control.avanzar(847, 1_000);
+        client.recibirFoto('desde-la-confirmacion');
+        assert.equal((await actual()).resultadoFoto.motivo, 'Respuesta rápida');
+        assert.equal((await actual()).proximoEnvio, turno(867) + 1_000);
+        assert.equal((await actual()).enviados, 1);
+        assert.deepEqual(workers.peticiones, []);
+    } finally {
+        confirmacion.resolve({ id: 'enviado' });
+    }
+});
+
+test('agrupa 2, 3 y 4 fotos y videos en 15 segundos fijos desde el primer archivo', async t => {
+    for (const [nombre, archivos, motivo, llamadas] of [
+        ['2 fotos y un duplicado', ['foto-1', 'foto-1', 'foto-2'], /Foto validada por IA/, 1],
+        ['3 fotos y un duplicado', ['foto-1', 'foto-2', 'foto-1', 'foto-3'], /Lote de 3 fotos/, 0],
+        ['4 fotos', ['foto-1', 'foto-2', 'foto-3', 'foto-4'], /Lote de 3 fotos/, 0],
+        ['foto y video', ['foto-1', 'video'], /Video recibido/, 0],
+        ['video solo', ['video'], /Video recibido/, 0],
+    ]) {
+        await t.test(nombre, async t => {
+            const { client, control, actual, peticiones } = await montarSeguimiento(t);
+            const descargas = [];
+            for (const [i, id] of archivos.entries()) {
+                control.avanzar(847, i === archivos.length - 1 && i > 0 ? 14_000 : i * 1_000);
+                client.recibirFoto(id, {
+                    type: id === 'video' ? 'video' : 'image',
+                    async downloadMedia() {
+                        descargas.push(id);
+                        return fotoSimulada;
+                    },
+                });
+            }
+            if (llamadas) {
+                control.avanzar(847, 14_999);
+                await esperar(30);
+                assert.equal((await actual()).proximoEnvio, turno(860));
+                assert.deepEqual(peticiones, []);
+                assert.deepEqual(descargas, []);
+                control.avanzar(847, 15_000);
+            }
+            const regla = await hasta(async () => {
+                const regla = await actual();
+                return regla.resultadoFoto && regla;
+            });
+            assert.match(regla.resultadoFoto.motivo, motivo);
+            assert.equal(regla.resultadoFoto.recibidaEn, turno(847));
+            assert.equal(regla.proximoEnvio, turno(867));
+            assert.equal(regla.enviados, 1);
+            assert.deepEqual(descargas, llamadas ? ['foto-1'] : []);
+            assert.deepEqual(peticiones, llamadas ? [`data:image/jpeg;base64,${fotoSimulada.data}`] : []);
+        });
+    }
+});
+
+test('usa la respuesta rápida una vez por recordatorio, incluso al recargar dentro de la ventana', async t => {
+    const { client, control, actual, peticiones } = await montarSeguimiento(t, medicion);
+    control.avanzar(844);
+    client.recibirFoto('primera');
+    const primera = await actual();
+    assert.equal(primera.proximoEnvio, turno(864));
+    assert.equal(primera.resultadoFoto.motivo, 'Respuesta rápida');
+    control.avanzar(844, 2_000);
+    client.recibirFoto('primera');
+    client.recibirFoto('otra-del-lote', { type: 'video' });
+    assert.deepEqual(await actual(), primera);
+    assert.deepEqual(peticiones, []);
+
+    await control.detener();
+    await control.iniciar();
+    control.avanzar(844, 16_000);
+    client.recibirFoto('fuera-del-lote');
+    assert.deepEqual(await actual(), primera);
+    control.avanzar(844, 31_000);
+    const regla = await hasta(async () => {
+        const regla = await actual();
+        return regla.resultadoFoto?.id === 'fuera-del-lote' && regla;
+    });
+    assert.equal(regla.proximoEnvio, turno(864));
+    assert.equal(regla.resultadoFoto.estado, 'mantenido');
+    assert.equal(peticiones.length, 1);
+});
+
+test('reprograma el pedido de las 14:24 según el material espontáneo de las 14:15', async t => {
+    const casos = [
+        { nombre: 'video', fotos: 0, estado: 'reiniciado', siguiente: 875, llamadas: 0 },
+        { nombre: 'tres fotos', fotos: 3, estado: 'reiniciado', siguiente: 875, llamadas: 0 },
+    ];
+    for (const fotos of [1, 2]) {
+        casos.push(
+            { nombre: `${fotos} foto(s), true`, fotos, estado: 'reiniciado', siguiente: 875, llamadas: 1 },
+            { nombre: `${fotos} foto(s), false`, fotos, estado: 'mantenido', siguiente: 864, llamadas: 1, resultado: medicion },
+            {
+                nombre: `${fotos} foto(s), error`, fotos, estado: 'fallido', siguiente: 864, llamadas: 1,
+                resultado() { throw new Error('Fallo simulado en Workers AI'); },
+            },
+        );
+    }
+    for (const { nombre, fotos, estado, siguiente, llamadas, resultado } of casos) {
+        await t.test(nombre, async t => {
+            const { client, control, actual, peticiones } = await montarSeguimiento(t, resultado, {
+                remitenteId: contacto.id._serialized,
+            });
+            assert.equal((await actual()).proximoEnvio, turno(860));
+            control.avanzar(844);
+            client.recibirFoto('respuesta');
+            assert.equal((await actual()).proximoEnvio, turno(864));
+            assert.equal((await actual()).resultadoFoto.motivo, 'Respuesta rápida');
+            assert.equal(peticiones.length, 0);
+
+            control.avanzar(855);
+            if (fotos === 0) client.recibirFoto('video', { type: 'video' });
+            for (let i = 0; i < fotos; i += 1) {
+                control.avanzar(855, i * 2_000);
+                client.recibirFoto(`foto-${i}`);
+            }
+            if (llamadas) {
+                assert.equal((await actual()).proximoEnvio, turno(864));
+                assert.equal(peticiones.length, 0);
+                control.avanzar(855, 15_000);
+            }
+            const regla = await hasta(async () => {
+                const regla = await actual();
+                return regla.resultadoFoto?.recibidaEn === turno(855) && regla;
+            });
+            assert.equal(regla.proximoEnvio, turno(siguiente));
+            assert.equal(regla.enviados, 1);
+            assert.equal(regla.resultadoFoto.estado, estado);
+            assert.equal(peticiones.length, llamadas);
+        });
+    }
+});
+
+test('acepta dos lotes espontáneos consecutivos y descarta los ID repetidos', async t => {
+    const { client, control, actual, peticiones } = await montarSeguimiento(t);
+    control.avanzar(844);
+    client.recibirFoto('respuesta');
+    assert.equal((await actual()).proximoEnvio, turno(864));
+
+    const ids = ['foto-1', 'foto-2', 'foto-3'];
+    for (const [i, id] of ids.entries()) {
+        control.avanzar(855, i * 1_000);
+        client.recibirFoto(id);
+    }
+    const primera = await actual();
+    assert.equal(primera.proximoEnvio, turno(875));
+    assert.equal(primera.resultadoFoto.id, ids[0]);
+    control.avanzar(855, 10_000);
+    client.recibirFoto('video-del-mismo-lote', { type: 'video' });
+    assert.deepEqual(await actual(), primera);
+
+    control.avanzar(865);
+    for (const id of ids) client.recibirFoto(id);
+    client.recibirFoto('video-del-mismo-lote', { type: 'video' });
+    control.avanzar(865, 15_000);
+    await esperar(30);
+    assert.deepEqual(await actual(), primera);
+    assert.equal(peticiones.length, 0);
+
+    control.avanzar(866);
+    client.recibirFoto('nuevo-video', { type: 'video' });
+    const segunda = await actual();
+    assert.equal(segunda.proximoEnvio, turno(886));
+    assert.equal(segunda.enviados, 1);
+    assert.equal(segunda.resultadoFoto.id, 'nuevo-video');
+    assert.equal(peticiones.length, 0);
+});
+
+test('el cierre de un lote anterior al nuevo envío descarta las fotos pendientes sin descargarlas', async t => {
+    const { client, control, actual, peticiones } = await montarSeguimiento(t);
+    let descargas = 0;
+    control.avanzar(859, 50_000);
+    client.recibirFoto('cerca-del-siguiente-envio', {
+        async downloadMedia() {
+            descargas += 1;
+            return fotoSimulada;
+        },
+    });
+    control.avanzar(860);
+    await hasta(async () => (await actual()).enviados === 2);
+    control.avanzar(860, 5_000);
+    await esperar(30);
+    assert.equal((await actual()).proximoEnvio, turno(880));
+    assert.equal((await actual()).resultadoFoto, null);
+    assert.equal(descargas, 0);
+    assert.deepEqual(peticiones, []);
+});
+
+test('acepta la respuesta rápida a un nuevo pedido durante el cierre del lote anterior', async t => {
+    const { client, control, actual, peticiones } = await montarSeguimiento(t);
+    control.avanzar(859, 50_000);
+    client.recibirFoto('anterior-al-pedido');
+    control.avanzar(860);
+    await hasta(async () => (await actual()).enviados === 2);
+
+    control.avanzar(860, 1_000);
+    client.recibirFoto('respuesta-al-nuevo-pedido');
+    const regla = await actual();
+    assert.equal(regla.proximoEnvio, turno(880) + 1_000);
+    assert.equal(regla.resultadoFoto.id, 'respuesta-al-nuevo-pedido');
+    assert.equal(regla.resultadoFoto.motivo, 'Respuesta rápida');
+    control.avanzar(860, 5_000);
+    await esperar(25);
+    assert.deepEqual(await actual(), regla);
+    assert.equal(peticiones.length, 0);
+});
+
+test('un video actualiza el próximo pedido aunque el planificador ya haya leído su turno', async t => {
+    const enCurso = Promise.withResolvers();
+    const envios = [];
+    const client = new WhatsAppSimulado(async (_id, texto) => {
+        envios.push(texto);
+        if (texto === 'Primer pedido') await enCurso.promise;
+        return { id: 'confirmado' };
+    });
+    const workers = workersSimulado();
+    const control = await montar(t, client, null, workers.clasificar);
+    try {
+        control.avanzar(839);
+        await control.buscar('Yo');
+        await control.repetir('Primer pedido', franjaFotos);
+        const { regla: segunda } = (await control.repetir('Segundo pedido', franjaFotos)).datos;
+        const actual = async () => (await control.agenda()).repetitivos.find(({ id }) => id === segunda.id);
+        control.avanzar(860);
+        await hasta(() => envios.length === 1);
+
+        control.avanzar(860, 1_000);
+        client.recibirFoto('video-recibido', { type: 'video' });
+        assert.equal((await actual()).proximoEnvio, turno(880) + 1_000);
+        enCurso.resolve();
+        await hasta(async () => (await control.agenda()).repetitivoEnCurso === null);
+        assert.deepEqual(envios, ['Primer pedido']);
+        assert.equal((await actual()).enviados, 0);
+        assert.equal(workers.peticiones.length, 0);
+    } finally {
+        enCurso.resolve();
+    }
+});
+
+test('mantiene separados los lotes de dos remitentes en el mismo chat', async t => {
+    const { client, control, actual, peticiones } = await montarSeguimiento(t, medicion);
+    const descargas = [];
+    control.avanzar(847);
+    for (const [i, author] of [contacto.id._serialized, '000@lid', contacto.id._serialized, '000@lid'].entries()) {
+        client.recibirFoto(`foto-${i}`, {
+            author,
+            async downloadMedia() {
+                descargas.push(i);
+                return fotoSimulada;
+            },
+        });
+    }
+    assert.equal((await actual()).resultadoFoto, null);
+    control.avanzar(847, 15_000);
+    await hasta(async () => peticiones.length === 2 && (await actual()).resultadoFoto?.estado === 'mantenido');
+    assert.equal((await actual()).proximoEnvio, turno(860));
+    assert.deepEqual(descargas, [0, 1]);
+});
+
+test('la ventana en cero y una franja sin recordatorio confirmado requieren validar la foto', async t => {
+    for (const campos of [{ minutosFotoSinIA: 0 }, { enviarAlInicio: false }]) {
+        await t.test(JSON.stringify(campos), async t => {
+            const { client, control, actual, peticiones } = await montarSeguimiento(t, fotoValida, campos);
+            control.avanzar(844);
+            client.recibirFoto('necesita-validacion');
+            assert.equal((await actual()).proximoEnvio, turno(860));
+            control.avanzar(844, 15_000);
+            await hasta(async () => (await actual()).resultadoFoto?.estado === 'reiniciado');
+            assert.equal((await actual()).proximoEnvio, turno(864));
+            assert.equal((await actual()).enviados, campos.enviarAlInicio === false ? 0 : 1);
+            assert.equal(peticiones.length, 1);
+        });
+    }
+});
+
+test('valida, guarda y migra los minutos de la ventana por regla', async t => {
+    const control = await montar(t, new WhatsAppSimulado());
+    await control.buscar('Yo');
+    for (const minutosFotoSinIA of [-1, 21, '5', null]) {
+        assert.equal((await control.repetir('Inválida', { ...franjaFotos, minutosFotoSinIA })).status, 400);
+    }
+    const { regla } = (await control.repetir('Usa cinco minutos', franjaFotos)).datos;
+    assert.equal(regla.minutosFotoSinIA, 5);
+    const { regla: corta } = (await control.repetir('Intervalo corto', { ...franjaFotos, intervalo: 2 })).datos;
+    assert.equal(corta.minutosFotoSinIA, 2);
+    assert.equal((await control.configurarReinicioConFoto(regla.id, true, 21)).status, 400);
+    assert.equal((await control.configurarReinicioConFoto(regla.id, true, 20)).datos.regla.minutosFotoSinIA, 20);
+    assert.equal((await control.configurarReinicioConFoto(regla.id, true, 2.5)).datos.regla.minutosFotoSinIA, 2.5);
+    assert.equal((await control.configurarReinicioConFoto(regla.id, true, 0)).datos.regla.minutosFotoSinIA, 0);
+
+    await control.detener();
+    const db = new DatabaseSync(control.databasePath);
+    db.prepare('UPDATE repetitivos SET minutosFotoSinIA = NULL WHERE id = ?').run(corta.id);
+    db.close();
+    await control.iniciar();
+    const { repetitivos } = await control.agenda();
+    assert.deepEqual(repetitivos.map(r => [r.id, r.minutosFotoSinIA]), [[corta.id, 2], [regla.id, 0]]);
+});
+
+test('omite las 12:00, confirma un solo envío a las 13:00 y sigue cada 20 minutos', async t => {
+    const confirmacion = Promise.withResolvers();
+    const envios = [];
+    const control = await montar(t, new WhatsAppSimulado(async (_id, texto) => {
+        envios.push(texto);
+        if (envios.length === 2) await confirmacion.promise;
+        return { id: 'confirmado' };
+    }));
+    const actual = async () => (await control.agenda()).repetitivos[0];
+    try {
+        await control.buscar('Yo');
+        control.avanzar(699);
+        const { status, datos: { regla } } = await control.repetir('Almuerzo', {
+            inicio: '11:20', pausarPorAlmuerzo: true,
+        });
+        assert.equal(status, 201);
+        assert.deepEqual([regla.enviarAlInicio, regla.inicioAlmuerzo, regla.finAlmuerzo, regla.proximoEnvio],
+            [0, '12:00', '13:00', turno(700)]);
+        control.avanzar(700);
+        const antes = await hasta(async () => {
+            const regla = await actual();
+            return regla.enviados === 1 && regla;
+        });
+        assert.equal(antes.proximoEnvio, turno(780));
+
+        for (const minuto of [720, 740, 760, 779]) {
+            control.avanzar(minuto);
+            await esperar(35);
+            assert.equal((await actual()).proximoEnvio, turno(780));
+            assert.equal((await actual()).enviados, 1);
+            assert.equal(envios.length, 1);
+        }
+
+        control.avanzar(780);
+        await hasta(() => envios.length === 2);
+        assert.equal((await actual()).enviados, 1);
+        confirmacion.resolve();
+        await hasta(async () => (await actual()).enviados === 2);
+        assert.equal((await actual()).proximoEnvio, turno(800));
+
+        control.avanzar(799);
+        await esperar(35);
+        assert.equal(envios.length, 2);
+        control.avanzar(800);
+        await hasta(async () => (await actual()).enviados === 3);
+        assert.equal((await actual()).proximoEnvio, turno(820));
+        assert.deepEqual(envios, ['Almuerzo', 'Almuerzo', 'Almuerzo']);
+    } finally {
+        confirmacion.resolve();
+    }
+});
+
+test('valida las horas y mantiene una pausa personalizada después de reiniciar el panel', async t => {
+    const envios = [];
+    const control = await montar(t, new WhatsAppSimulado(async (_id, texto) => {
+        envios.push(texto);
+        return { id: 'confirmado' };
+    }));
+    const actual = async () => (await control.agenda()).repetitivos[0];
+    await control.buscar('Yo');
+    for (const [inicioAlmuerzo, finAlmuerzo] of [['12:00', '12:00'], ['23:00', '01:00'], ['12:00', '24:00'], ['', '13:00']]) {
+        const { status, datos } = await control.repetir('Inválido', { pausarPorAlmuerzo: true, inicioAlmuerzo, finAlmuerzo });
+        assert.equal(status, 400);
+        assert.match(datos.error, /fin del almuerzo posterior/);
+    }
+    assert.equal((await control.repetir('Inválido', { pausarPorAlmuerzo: 'true' })).status, 400);
+
+    control.avanzar(730);
+    const campos = { inicio: '12:10', fin: '13:35', pausarPorAlmuerzo: true, inicioAlmuerzo: '12:10', finAlmuerzo: '12:55' };
+    const { status, datos: { regla } } = await control.repetir('Pausa personalizada', campos);
+    assert.equal(status, 201);
+    assert.deepEqual([regla.pausarPorAlmuerzo, regla.inicioAlmuerzo, regla.finAlmuerzo, regla.proximoEnvio],
+        [1, '12:10', '12:55', turno(775)]);
+    await control.detener();
+    control.avanzar(750);
+    await control.iniciar();
+    assert.deepEqual(await actual(), regla);
+
+    control.avanzar(775);
+    await hasta(async () => (await actual()).enviados === 1);
+    assert.equal((await actual()).proximoEnvio, turno(795));
+    await esperar(35);
+    assert.deepEqual(envios, ['Pausa personalizada']);
+
+    await control.detener();
+    control.avanzar(1440 + 775, 1);
+    await control.iniciar();
+    assert.equal((await actual()).proximoEnvio, turno(1440 + 795));
+    control.avanzar(1440 + 795);
+    await hasta(async () => (await actual()).enviados === 2);
+    assert.deepEqual(envios, ['Pausa personalizada', 'Pausa personalizada']);
+});
+
+test('al terminar el almuerzo respeta los cierres de franja y ambas acciones de detener', async t => {
+    const envios = [];
+    const control = await montar(t, new WhatsAppSimulado(async (_id, texto) => {
+        envios.push(texto);
+        return { id: 'confirmado' };
+    }));
+    const obtener = async id => (await control.agenda()).repetitivos.find(regla => regla.id === id);
+    await control.buscar('Yo');
+    control.avanzar(710);
+    const { regla: individual } = (await control.repetir('Detener', { pausarPorAlmuerzo: true })).datos;
+    const { regla: todas } = (await control.repetir('Detener todos', { pausarPorAlmuerzo: true })).datos;
+    control.avanzar(725);
+    assert.equal((await control.detenerRegla(individual.id)).datos.regla.estado, 'detenido');
+    assert.deepEqual((await control.detenerTodas()).datos.ids, [todas.id]);
+
+    for (const fin of ['11:50', '12:45']) {
+        const { regla } = (await control.repetir(`Cierra a las ${fin}`, {
+            inicio: '11:20', fin, pausarPorAlmuerzo: true,
+        })).datos;
+        assert.equal(regla.proximoEnvio, turno(1440 + 700));
+    }
+    const { regla: alCierre } = (await control.repetir('Reanuda al cierre', {
+        inicio: '12:50', fin: '13:00', intervalo: 20, pausarPorAlmuerzo: true,
+    })).datos;
+    assert.equal(alCierre.proximoEnvio, turno(780));
+
+    control.avanzar(780);
+    await hasta(async () => (await obtener(alCierre.id)).enviados === 1);
+    assert.equal((await obtener(alCierre.id)).proximoEnvio, turno(1440 + 780));
+    await esperar(35);
+    assert.deepEqual(envios, ['Reanuda al cierre']);
+    for (const { id } of [individual, todas]) {
+        const detenida = await obtener(id);
+        assert.deepEqual([detenida.estado, detenida.proximoEnvio, detenida.enviados], ['detenido', null, 0]);
+    }
+});
+
+test('el reinicio manual y una foto válida durante la pausa conservan los turnos de reanudación', async t => {
+    const envios = [];
+    const client = new WhatsAppSimulado(async (_id, texto) => {
+        envios.push(texto);
+        return { id: 'confirmado' };
+    });
+    const control = await montar(t, client, null, async () => fotoValida);
+    const actual = async () => (await control.agenda()).repetitivos[0];
+    await control.buscar('Yo');
+    control.avanzar(710);
+    const { regla } = (await control.repetir('Con foto', { pausarPorAlmuerzo: true, reiniciarConFoto: true })).datos;
+    assert.equal(regla.proximoEnvio, turno(780));
+    const antesDeLaPausa = await control.reiniciarIntervalo(regla.id);
+    assert.equal(antesDeLaPausa.status, 200);
+    assert.equal(antesDeLaPausa.datos.regla.proximoEnvio, turno(780));
+
+    control.avanzar(730);
+    const manual = await control.reiniciarIntervalo(regla.id);
+    assert.equal(manual.status, 409);
+    assert.match(manual.datos.error, /pausa por almuerzo/);
+    client.recibirFoto('durante-el-almuerzo');
+    await hasta(async () => (await actual()).resultadoFoto);
+    const conFoto = await actual();
+    assert.equal(conFoto.resultadoFoto.estado, 'mantenido');
+    assert.match(conFoto.resultadoFoto.motivo, /pausa por almuerzo/);
+    assert.equal(conFoto.reiniciadoEn, turno(710));
+    assert.equal(conFoto.proximoEnvio, turno(780));
+
+    control.avanzar(750);
+    await esperar(35);
+    assert.deepEqual(envios, []);
+    control.avanzar(780);
+    await hasta(async () => (await actual()).enviados === 1);
+    assert.equal((await actual()).proximoEnvio, turno(800));
+    assert.deepEqual(envios, ['Con foto']);
+});
+
+test('omite un turno si WhatsApp termina de verificar la conexión al comenzar el almuerzo', async t => {
+    const verificacion = Promise.withResolvers();
+    const envios = [];
+    const client = new WhatsAppSimulado(async (_id, texto) => {
+        envios.push(texto);
+        return { id: 'confirmado' };
+    });
+    const control = await montar(t, client);
+    const actual = async () => (await control.agenda()).repetitivos[0];
+    try {
+        await control.buscar('Yo');
+        control.avanzar(718);
+        await control.repetir('Cruza el inicio de la pausa', { inicio: '11:39', pausarPorAlmuerzo: true });
+        t.mock.method(client, 'getState', () => verificacion.promise);
+        control.avanzar(719, 59_500);
+        await hasta(async () => (await actual()).estado === 'enviando');
+        control.avanzar(720);
+        verificacion.resolve('CONNECTED');
+        await hasta(async () => (await actual()).proximoEnvio === turno(780));
+        assert.deepEqual(envios, []);
+        assert.equal((await actual()).enviados, 0);
+        control.avanzar(780);
+        await hasta(async () => (await actual()).enviados === 1);
+        assert.deepEqual(envios, ['Cruza el inicio de la pausa']);
+    } finally {
+        verificacion.resolve('CONNECTED');
+    }
+});
+
+test('una foto reinicia dos reglas a las 14:35 con un solo análisis y cancela el envío de las 14:20', async t => {
+    const envios = [];
+    const respuesta = Promise.withResolvers();
+    const client = new WhatsAppSimulado(async (_id, texto) => {
+        envios.push(texto);
+        return { id: 'confirmado' };
+    });
+    let analisis = 0;
+    let descargas = 0;
+    const control = await montar(t, client, null, async imagen => {
+        assert.deepEqual(imagen, fotoSimulada);
+        analisis += 1;
+        return respuesta.promise;
+    });
+    control.avanzar(850);
+    await control.buscar('Yo');
+    const { regla } = (await control.repetir('Primera regla', { ...franjaFotos, reiniciarConFoto: undefined })).datos;
+    assert.equal(regla.reiniciarConFoto, 0);
+    assert.equal((await control.configurarReinicioConFoto(regla.id, 'true')).status, 400);
+    assert.equal((await control.configurarReinicioConFoto(regla.id, true)).datos.regla.reiniciarConFoto, 1);
+    await control.repetir('Segunda regla', franjaFotos);
+    assert.ok((await control.agenda()).repetitivos.every(r => r.proximoEnvio === turno(860)));
+
+    control.avanzar(855);
+    const recibir = () => client.recibirFoto('foto-campo', {
+        async downloadMedia() {
+            descargas += 1;
+            return fotoSimulada;
+        },
+    });
+    recibir();
+    recibir();
+    control.avanzar(855, 15_000);
+    await hasta(() => analisis === 1);
+    control.avanzar(856);
+    respuesta.resolve(fotoValida);
+    await hasta(async () => (await control.agenda()).repetitivos.every(r => r.resultadoFoto?.estado === 'reiniciado'));
+
+    await control.detener();
+    await control.iniciar();
+    client.cambiarEstado('TIMEOUT');
+    client.cambiarEstado('CONNECTED');
+    recibir();
+    control.avanzar(860);
+    await esperar(45);
+    assert.equal(analisis, 1);
+    assert.equal(descargas, 1);
+    assert.deepEqual(envios, []);
+    for (const actual of (await control.agenda()).repetitivos) {
+        assert.equal(actual.reiniciarConFoto, 1);
+        assert.equal(actual.proximoEnvio, turno(875));
+        assert.equal(actual.enviados, 0);
+        assert.deepEqual(actual.resultadoFoto, {
+            id: 'foto-campo', recibidaEn: turno(855), estado: 'reiniciado', motivo: `Foto validada por IA. ${fotoValida.motivo}`,
+        });
+    }
+
+    control.avanzar(875);
+    await hasta(async () => (await control.agenda()).repetitivos.every(r => r.enviados === 1));
+    assert.deepEqual(envios, ['Primera regla', 'Segunda regla']);
+});
+
+test('descarga únicamente imágenes entrantes del chat, remitente y franja habilitados; una medición mantiene el horario', async t => {
+    const client = new WhatsAppSimulado();
+    let descargas = 0;
+    let analisis = 0;
+    const control = await montar(t, client, null, async () => {
+        analisis += 1;
+        return medicion;
+    });
+    const recibir = (id, cambios) => client.recibirFoto(id, {
+        async downloadMedia() {
+            descargas += 1;
+            return fotoSimulada;
+        },
+        ...cambios,
+    });
+
+    await control.buscar('Yo');
+    const { regla } = (await control.repetir('Pedir foto', { ...franjaFotos, remitenteId: contacto.id._serialized })).datos;
+    control.avanzar(839);
+    recibir('fuera-de-franja');
+    control.avanzar(855);
+    recibir('propia', { fromMe: true });
+    recibir('fuera-de-franja');
+    recibir('otro-chat', { from: tecnicos.id._serialized });
+    recibir('otro-remitente', { author: '000@lid' });
+    recibir('texto', { type: 'chat' });
+    await control.configurarReinicioConFoto(regla.id, false);
+    recibir('opcion-desactivada');
+    await control.configurarReinicioConFoto(regla.id, true);
+    recibir('medicion');
+    control.avanzar(855, 15_000);
+
+    const actual = await hasta(async () => {
+        const [actual] = (await control.agenda()).repetitivos;
+        return actual.resultadoFoto && actual;
+    });
+    assert.equal(descargas, 1);
+    assert.equal(analisis, 1);
+    assert.equal(actual.proximoEnvio, turno(860));
+    assert.equal(actual.enviados, 0);
+    assert.deepEqual(actual.resultadoFoto, {
+        id: 'medicion', recibidaEn: turno(855), estado: 'mantenido', motivo: medicion.motivo,
+    });
+    control.avanzar(860);
+    await hasta(async () => (await control.agenda()).repetitivos[0].enviados === 1);
+});
+
+test('una respuesta truncada y un HTTP 429 mantienen el horario con una petición por lote', async t => {
+    const solicitudes = [];
+    const aviso = t.mock.method(console, 'warn', () => {});
+    const ray = '230b030023ae2822-EZE';
+    const env = {
+        CLOUDFLARE_ACCOUNT_ID: 'cuenta-simulada', CLOUDFLARE_API_TOKEN: 'token-simulado',
+        CLOUDFLARE_VISION_MODEL: '@cf/google/gemma-4-26b-a4b-it',
+    };
+    const client = new WhatsAppSimulado();
+    let respuesta = () => Response.json({
+        choices: [{ finish_reason: 'length', message: { content: '' } }],
+        usage: { completion_tokens: 512 },
+    }, { headers: { 'cf-ray': ray } });
+    const control = await montar(t, client, null, imagen => clasificarFoto(imagen, {
+        env, fetchImpl: async (_url, opciones) => {
+            solicitudes.push(JSON.parse(opciones.body));
+            return respuesta();
+        },
+    }));
+    await control.buscar('Yo');
+    await control.repetir('Pedir foto', franjaFotos);
+    control.avanzar(855);
+    client.recibirFoto('truncada');
+    control.avanzar(855, 15_000);
+
+    async function verificarFallo(id, motivo) {
+        const actual = await hasta(async () => {
+            const [actual] = (await control.agenda()).repetitivos;
+            return actual.resultadoFoto?.id === id && actual;
+        });
+        assert.equal(actual.resultadoFoto.estado, 'fallido');
+        assert.match(actual.resultadoFoto.motivo, motivo);
+        assert.equal(actual.proximoEnvio, turno(860));
+        assert.equal(actual.enviados, 0);
+    }
+
+    const diagnostico = new RegExp(`cf-ray ${ray}, completion_tokens=512.*finish_reason=length`);
+    await verificarFallo('truncada', diagnostico);
+    assert.equal(solicitudes.length, 1);
+    assert.equal(solicitudes[0].max_completion_tokens, 512);
+    assert.deepEqual(solicitudes[0].chat_template_kwargs, { enable_thinking: false });
+    assert.equal(aviso.mock.callCount(), 1);
+    assert.equal(aviso.mock.calls[0].arguments[0], 'Análisis fallido.');
+    assert.match(aviso.mock.calls[0].arguments[1], diagnostico);
+    respuesta = () => Response.json({}, { status: 429 });
+    client.recibirFoto('limite');
+    control.avanzar(855, 30_000);
+    await verificarFallo('limite', /HTTP 429/);
+    assert.equal(solicitudes.length, 2);
+    delete env.CLOUDFLARE_API_TOKEN;
+    client.recibirFoto('sin-credenciales');
+    control.avanzar(855, 45_000);
+    await verificarFallo('sin-credenciales', /CLOUDFLARE_API_TOKEN/);
+    assert.equal(solicitudes.length, 2);
+    control.avanzar(860);
+    await hasta(async () => (await control.agenda()).repetitivos[0].enviados === 1);
+});
+
+test('un análisis pendiente se descarta cuando cambia el ciclo o la configuración', async t => {
+    for (const caso of ['detener', 'reanudar', 'desactivar', 'manual', 'envío', 'almuerzo', 'cierre']) {
+        await t.test(caso, async t => {
+            const lenta = Promise.withResolvers();
+            const client = new WhatsAppSimulado();
+            const workers = workersSimulado(lenta.promise);
+            const control = await montar(t, client, null, workers.clasificar);
+            const actual = async () => (await control.agenda()).repetitivos[0];
+            await control.buscar('Yo');
+            const pausa = caso === 'almuerzo'
+                ? { pausarPorAlmuerzo: true, inicioAlmuerzo: '14:17', finAlmuerzo: '14:40' } : {};
+            // La próxima franja ya está programada, por lo que el cierre solo invalida el análisis.
+            const cierre = caso === 'cierre' ? { fin: '14:59' } : {};
+            if (caso === 'cierre') control.avanzar(890);
+            const { regla } = (await control.repetir('Pedir foto', { ...franjaFotos, ...pausa, ...cierre })).datos;
+            const minuto = caso === 'cierre' ? 898 : 855;
+            control.avanzar(minuto);
+            client.recibirFoto('lenta');
+            control.avanzar(minuto, 15_000);
+            await hasta(() => workers.peticiones.length === 1);
+            if (caso === 'cierre') control.avanzar(899, 1);
+            else control.avanzar(857);
+            if (caso === 'detener' || caso === 'reanudar') await control.detenerRegla(regla.id);
+            if (caso === 'reanudar') await control.reanudarRegla(regla.id);
+            if (caso === 'desactivar') await control.configurarReinicioConFoto(regla.id, false);
+            if (caso === 'manual') await control.reiniciarIntervalo(regla.id);
+            if (caso === 'envío') {
+                control.avanzar(860);
+                await hasta(async () => (await actual()).enviados === 1);
+            }
+            const anterior = await actual();
+            if (caso === 'envío') assert.equal(anterior.proximoEnvio, turno(880));
+            if (caso === 'cierre') assert.equal(anterior.proximoEnvio, turno(1440 + 860));
+            lenta.resolve(fotoValida);
+            await esperar(25);
+            assert.deepEqual(await actual(), anterior);
+            assert.equal(workers.peticiones.length, 1);
+        });
+    }
+});
+
+test('un resultado tardío conserva el reinicio del lote espontáneo más reciente', async t => {
+    const lenta = Promise.withResolvers();
+    const { client, control, actual, peticiones } = await montarSeguimiento(t, lenta.promise);
+    control.avanzar(844);
+    client.recibirFoto('respuesta');
+    assert.equal((await actual()).proximoEnvio, turno(864));
+    control.avanzar(855);
+    client.recibirFoto('lenta');
+    control.avanzar(855, 15_000);
+    await hasta(() => peticiones.length === 1);
+
+    control.avanzar(857);
+    client.recibirFoto('video-reciente', { type: 'video' });
+    const reciente = await actual();
+    assert.equal(reciente.proximoEnvio, turno(877));
+    assert.equal(reciente.enviados, 1);
+    assert.equal(reciente.resultadoFoto.id, 'video-reciente');
+    lenta.resolve(fotoValida);
+    await esperar(25);
+    assert.deepEqual(await actual(), reciente);
+    assert.equal(peticiones.length, 1);
+});
+
+test('un lote más reciente sigue vigente mientras se valida un lote anterior', async t => {
+    const primera = Promise.withResolvers();
+    const segunda = Promise.withResolvers();
+    const { client, control, actual, peticiones } = await montarSeguimiento(t, llamada => (
+        llamada === 1 ? primera.promise : segunda.promise
+    ));
+    control.avanzar(844);
+    client.recibirFoto('respuesta');
+    control.avanzar(855);
+    client.recibirFoto('primera');
+    control.avanzar(855, 15_000);
+    await hasta(() => peticiones.length === 1);
+    control.avanzar(856);
+    client.recibirFoto('segunda');
+    control.avanzar(856, 15_000);
+    await hasta(() => peticiones.length === 2);
+
+    primera.resolve(fotoValida);
+    await hasta(async () => (await actual()).proximoEnvio === turno(875));
+    segunda.resolve(fotoValida);
+    const reciente = await hasta(async () => {
+        const regla = await actual();
+        return regla.resultadoFoto?.id === 'segunda' && regla;
+    });
+    assert.equal(reciente.proximoEnvio, turno(876));
+    assert.equal(reciente.enviados, 1);
+    assert.equal(peticiones.length, 2);
 });
 
 test('una confirmación demorada mantiene el siguiente turno incluso si llega en el minuto del cierre', async t => {

@@ -124,8 +124,13 @@ textarea, input {
 textarea { display: block; resize: vertical; }
 .horario { display: grid; grid-template-columns: minmax(0, 3fr) minmax(0, 2fr); gap: .75rem; margin-top: 1rem; }
 .franja { grid-template-columns: repeat(3, minmax(0, 1fr)); }
-.enviar-al-inicio { display: flex; align-items: center; gap: .5rem; margin: .8rem 0 0; }
-.enviar-al-inicio input { flex: none; width: 1rem; height: 1rem; min-height: 0; margin: 0; accent-color: #146344; }
+.opciones-regla { margin-bottom: 1rem; }
+.opciones-regla > :first-child { margin-top: 0; }
+.almuerzo { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+.almuerzo[hidden] { display: none; }
+.opcion-regla { display: flex; align-items: center; gap: .5rem; margin: .8rem 0 0; }
+.opcion-regla input { flex: none; width: 1rem; height: 1rem; min-height: 0; margin: 0; accent-color: #146344; }
+.ventana-foto { max-width: 18rem; margin-top: .75rem; }
 
 button {
     width: 100%;
@@ -192,10 +197,11 @@ fieldset:disabled textarea, fieldset:disabled input { background: #f1f4f1; }
 .datos-mensaje { display: flex; align-items: baseline; gap: .4rem .8rem; flex-wrap: wrap; margin-top: .45rem; }
 .datos-mensaje time, .vacio, .detalle { color: #52645a; font-size: .9rem; }
 .estado { background: #eaf4ee; color: #20543e; border-radius: .4rem; padding: .1rem .45rem; font-size: .85rem; font-variant-numeric: tabular-nums; }
-.estado-revisar, .estado-error, .estado-desconectado, .estado-sin_horario { background: #fff1e1; color: #814307; }
+.estado-revisar, .estado-error, .estado-desconectado, .estado-sin_horario, .estado-almuerzo { background: #fff1e1; color: #814307; }
 .estado-vencido, .estado-detenido { background: #eef0ed; color: #49584f; }
 .total-enviados { color: #20543e; font-size: .875rem; font-weight: 650; font-variant-numeric: tabular-nums; }
-.detener { width: auto; min-height: 2rem; margin-left: auto; padding: .15rem .65rem; font-size: .875rem; }
+.datos-mensaje .acciones-repetitivos { flex-wrap: wrap; justify-content: flex-end; }
+.datos-mensaje .secundario { min-height: 2rem; padding: .15rem .65rem; font-size: .875rem; }
 .detalle { margin-top: .35rem; }
 .aviso { color: #20543e; margin-top: .7rem; font-size: .9rem; }
 .error, .error-actualizacion { color: #983b29; }

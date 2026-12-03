@@ -1,7 +1,10 @@
 import React, { useEffect, useRef, useState } from 'react';
 import { createRoot } from 'react-dom/client';
 import { DateTime } from 'luxon';
-import { minutosDelDia, parsearHorario, ZONA } from '../horario.mjs';
+import {
+    ALMUERZO_PREDETERMINADO, dentroDeFranja, ERROR_HORARIO_ALMUERZO, ERROR_MINUTOS_FOTO, finPausaAlmuerzo,
+    horarioAlmuerzoValido, MINUTO, MINUTOS_FOTO_PREDETERMINADOS, minutosDelDia, minutosFotoValidos, parsearHorario, ZONA,
+} from '../horario.mjs';
 import './panel.css';
 
 const formato = new Intl.DateTimeFormat('es-AR', {
@@ -34,6 +37,13 @@ const efectosAlEliminar = {
     enviados: 'Los mensajes ya entregados siguen en WhatsApp.',
 };
 const repetitivoActivo = ({ estado }) => estado === 'activo' || estado === 'enviando';
+const etiquetaReinicioConFoto = 'Reiniciar intervalo al recibir una foto de seguimiento';
+const etiquetaVentanaFoto = 'Minutos para aceptar una foto sin IA';
+const estadosFoto = {
+    reiniciado: 'Intervalo reiniciado',
+    mantenido: 'Horario mantenido',
+    fallido: 'Análisis fallido',
+};
 
 async function enviarSolicitud(ruta, datos, method = 'POST') {
     const respuesta = await fetch(ruta, {
@@ -298,6 +308,12 @@ function Formulario({ tipo, ahora, alGuardar }) {
     const [destinatario, setDestinatario] = useState(null);
     const [guardando, setGuardando] = useState(false);
     const [aviso, setAviso] = useState(null);
+    const [pausarPorAlmuerzo, setPausarPorAlmuerzo] = useState(false);
+    const [reiniciarConFoto, setReiniciarConFoto] = useState(false);
+    const [intervalo, setIntervalo] = useState('');
+    const [ventanaFoto, setVentanaFoto] = useState(null);
+    const maximoFoto = Number(intervalo) > 0 ? Number(intervalo) : undefined;
+    const ventanaPredeterminada = Math.min(MINUTOS_FOTO_PREDETERMINADOS, maximoFoto ?? MINUTOS_FOTO_PREDETERMINADOS);
 
     async function programar(evento) {
         evento.preventDefault();
@@ -313,15 +329,34 @@ function Formulario({ tipo, ahora, alGuardar }) {
             setAviso({ error: true, texto: 'Elegí una fecha y hora futuras en hora de Argentina.' });
             return;
         }
+        if (pausarPorAlmuerzo && !horarioAlmuerzoValido(campos.inicioAlmuerzo, campos.finAlmuerzo)) {
+            setAviso({ error: true, texto: ERROR_HORARIO_ALMUERZO });
+            return;
+        }
+        const minutosFotoSinIA = campos.minutosFotoSinIA === '' ? NaN : Number(campos.minutosFotoSinIA);
+        if (reiniciarConFoto && !minutosFotoValidos(minutosFotoSinIA, Number(campos.intervalo))) {
+            setAviso({ error: true, texto: ERROR_MINUTOS_FOTO });
+            return;
+        }
 
         setGuardando(true);
         try {
             await enviarSolicitud(repetitivo ? '/api/repetitivos' : '/api/mensajes', {
                 ...campos,
-                ...(repetitivo ? { intervalo: Number(campos.intervalo), enviarAlInicio: campos.enviarAlInicio === 'on' } : {}),
+                ...(repetitivo ? {
+                    intervalo: Number(campos.intervalo),
+                    enviarAlInicio: campos.enviarAlInicio === 'on',
+                    reiniciarConFoto,
+                    ...(reiniciarConFoto ? { minutosFotoSinIA } : {}),
+                    pausarPorAlmuerzo,
+                } : {}),
                 destinatarioId: destinatario.id,
             });
             formulario.reset();
+            setPausarPorAlmuerzo(false);
+            setReiniciarConFoto(false);
+            setIntervalo('');
+            setVentanaFoto(null);
             alGuardar();
             setAviso({ error: false, texto: repetitivo ? 'Mensaje repetitivo programado.' : 'Mensaje programado.' });
         } catch (error) {
@@ -339,13 +374,54 @@ function Formulario({ tipo, ahora, alGuardar }) {
                 alCambiar={setDestinatario} ocupado={guardando} />
             <form onSubmit={programar} noValidate>
                 <fieldset disabled={guardando || !destinatario}>
+                    {repetitivo && (
+                        <div className="opciones-regla">
+                            <label className="opcion-regla">
+                                <input type="checkbox" name="enviarAlInicio" />
+                                Enviar el primer mensaje al iniciar la franja
+                            </label>
+                            <label className="opcion-regla">
+                                <input type="checkbox" checked={reiniciarConFoto}
+                                    onChange={evento => setReiniciarConFoto(evento.target.checked)} />
+                                {etiquetaReinicioConFoto}
+                            </label>
+                            {reiniciarConFoto && (
+                                <div className="ventana-foto">
+                                    <label htmlFor="minutosFotoSinIA">{etiquetaVentanaFoto}</label>
+                                    <input id="minutosFotoSinIA" name="minutosFotoSinIA" type="number"
+                                        min="0" max={maximoFoto} step="any" required
+                                        value={ventanaFoto ?? ventanaPredeterminada}
+                                        onChange={evento => setVentanaFoto(evento.target.value)} />
+                                </div>
+                            )}
+                            <label className="opcion-regla">
+                                <input type="checkbox" name="pausarPorAlmuerzo" checked={pausarPorAlmuerzo}
+                                    onChange={evento => setPausarPorAlmuerzo(evento.target.checked)} />
+                                Pausar durante el almuerzo
+                            </label>
+                            <fieldset className="horario almuerzo" aria-label="Horario del almuerzo"
+                                hidden={!pausarPorAlmuerzo} disabled={!pausarPorAlmuerzo}>
+                                <div>
+                                    <label htmlFor="inicioAlmuerzo">Inicio del almuerzo</label>
+                                    <input id="inicioAlmuerzo" name="inicioAlmuerzo" type="time"
+                                        defaultValue={ALMUERZO_PREDETERMINADO.inicioAlmuerzo} required />
+                                </div>
+                                <div>
+                                    <label htmlFor="finAlmuerzo">Fin del almuerzo</label>
+                                    <input id="finAlmuerzo" name="finAlmuerzo" type="time"
+                                        defaultValue={ALMUERZO_PREDETERMINADO.finAlmuerzo} required />
+                                </div>
+                            </fieldset>
+                        </div>
+                    )}
                     <label htmlFor={`${tipo}-texto`}>Mensaje</label>
                     <textarea id={`${tipo}-texto`} name="texto" rows={repetitivo ? 3 : 5} required />
                     {repetitivo ? (
                         <div className="horario franja">
                             <div>
                                 <label htmlFor="intervalo">Intervalo en minutos</label>
-                                <input id="intervalo" name="intervalo" type="number" min="1" step="1" required />
+                                <input id="intervalo" name="intervalo" type="number" min="1" step="1" required
+                                    value={intervalo} onChange={evento => setIntervalo(evento.target.value)} />
                             </div>
                             <div>
                                 <label htmlFor="inicio">Hora de inicio</label>
@@ -369,12 +445,6 @@ function Formulario({ tipo, ahora, alGuardar }) {
                             </div>
                         </div>
                     )}
-                    {repetitivo && (
-                        <label className="enviar-al-inicio">
-                            <input type="checkbox" name="enviarAlInicio" />
-                            Enviar el primer mensaje al iniciar la franja
-                        </label>
-                    )}
                     <button type="submit">{guardando ? 'Guardando…' : 'Programar'}</button>
                 </fieldset>
                 {aviso && (
@@ -387,34 +457,51 @@ function Formulario({ tipo, ahora, alGuardar }) {
     );
 }
 
-function estadoRepetitivo(regla, ahora) {
-    if (regla.estado === 'detenido') return 'Detenido';
-    if (regla.estado === 'enviando') return 'Enviando';
-    if (regla.proximoEnvio === null) return 'Sin horarios válidos';
+function estadoRepetitivo({ estado, inicio }, proximoEnvio, ahora) {
+    if (estado === 'detenido') return 'Detenido';
+    if (estado === 'enviando') return 'Enviando';
+    if (proximoEnvio === null) return 'Sin horarios válidos';
 
-    const inicioFranja = DateTime.fromMillis(regla.proximoEnvio, { zone: ZONA })
-        .startOf('day').plus({ minutes: minutosDelDia(regla.inicio) });
-    if (ahora < inicioFranja.toMillis()) return `Esperando inicio · ${regla.inicio}`;
-    return cuentaRegresiva(regla.proximoEnvio, ahora, true);
+    const inicioFranja = DateTime.fromMillis(proximoEnvio, { zone: ZONA })
+        .startOf('day').plus({ minutes: minutosDelDia(inicio) });
+    if (ahora < inicioFranja.toMillis()) return `Esperando inicio · ${inicio}`;
+    return cuentaRegresiva(proximoEnvio, ahora, true);
 }
 
-function FilaRepetitivo({ regla, ahora, alCambiarEstado, confirmarBorrado }) {
-    const [cambiandoEstado, setCambiandoEstado] = useState(false);
+function FilaRepetitivo({ regla, ahora, enviando, alCambiarRegla, confirmarBorrado }) {
+    const [accionEnCurso, setAccionEnCurso] = useState(null);
     const [error, setError] = useState('');
     const activa = repetitivoActivo(regla);
+    const finDePausa = regla.estado === 'detenido' ? null : finPausaAlmuerzo(regla, ahora);
+    const puedeReiniciar = regla.estado === 'activo' && !enviando && finDePausa === null && dentroDeFranja(regla, ahora);
+    const reiniciando = accionEnCurso?.nombre === 'reiniciar-intervalo';
+    const proximoEnvio = reiniciando ? accionEnCurso.proximoEnvio : regla.proximoEnvio;
+    const reanudaTrasAlmuerzo = finDePausa !== null && proximoEnvio !== null && proximoEnvio <= finDePausa
+        && dentroDeFranja(regla, finDePausa);
+    const resultadoFoto = regla.resultadoFoto;
 
-    async function cambiarEstado() {
-        const accion = activa ? 'detener' : 'reanudar';
-        setCambiandoEstado(true);
+    async function cambiarRegla(accion, datos, metodo) {
+        setAccionEnCurso({ nombre: accion, proximoEnvio: regla.proximoEnvio });
         setError('');
         try {
-            await enviarSolicitud(`/api/repetitivos/${regla.id}/${accion}`);
-            alCambiarEstado();
+            const { regla: actualizada } = await enviarSolicitud(`/api/repetitivos/${regla.id}/${accion}`, datos, metodo);
+            alCambiarRegla(actualizada);
         } catch (error) {
-            setError(errorSolicitud(error, `No se pudo ${accion} la programación.`));
+            const mensajes = {
+                'reiniciar-intervalo': 'No se pudo reiniciar el intervalo.',
+                'reinicio-con-foto': 'No se pudo guardar la opción de reinicio con foto.',
+            };
+            const detalle = mensajes[accion] ?? `No se pudo ${accion} la programación.`;
+            setError(errorSolicitud(error, detalle));
         } finally {
-            setCambiandoEstado(false);
+            setAccionEnCurso(null);
         }
+    }
+
+    function guardarVentanaFoto(evento) {
+        evento.preventDefault();
+        const minutosFotoSinIA = Number(new FormData(evento.currentTarget).get('minutosFotoSinIA'));
+        void cambiarRegla('reinicio-con-foto', { habilitado: true, minutosFotoSinIA }, 'PATCH');
     }
 
     return (
@@ -427,28 +514,63 @@ function FilaRepetitivo({ regla, ahora, alCambiarEstado, confirmarBorrado }) {
             <p className="texto-mensaje">{regla.texto}</p>
             <p className="detalle">Cada {regla.intervalo} min · {regla.inicio} a {regla.fin}</p>
             <div className="datos-mensaje">
-                <span className={`estado estado-${regla.estado}`}>
-                    {estadoRepetitivo(regla, ahora)}
+                <span className={`estado estado-${finDePausa === null ? regla.estado : 'almuerzo'}`}>
+                    {finDePausa === null ? estadoRepetitivo(regla, proximoEnvio, ahora) : (
+                        <>
+                            En pausa por almuerzo hasta las {regla.finAlmuerzo}
+                            {reanudaTrasAlmuerzo && ` · ${cuentaRegresiva(finDePausa, ahora, true)}`}
+                        </>
+                    )}
                 </span>
                 <span className="total-enviados">Enviados: {regla.enviados}</span>
-                {regla.estado === 'activo' && regla.proximoEnvio !== null && (
-                    <time dateTime={new Date(regla.proximoEnvio).toISOString()}>
-                        Próximo envío · {formato.format(regla.proximoEnvio)}
+                {regla.estado === 'activo' && proximoEnvio !== null && !reanudaTrasAlmuerzo && (
+                    <time dateTime={new Date(proximoEnvio).toISOString()}>
+                        Próximo envío · {(proximoEnvio % MINUTO ? formatoEnvio : formato).format(proximoEnvio)}
                     </time>
                 )}
-                {(activa || regla.estado === 'detenido') && (
-                    <button type="button" className="secundario detener" disabled={cambiandoEstado} onClick={cambiarEstado}>
-                        {activa ? 'Detener' : 'Reanudar'}
+                <div className="acciones-repetitivos">
+                    <button type="button" className="secundario" disabled={accionEnCurso !== null || !puedeReiniciar}
+                        onClick={() => cambiarRegla('reiniciar-intervalo')}>
+                        {reiniciando ? 'Reiniciando…' : 'Reiniciar intervalo'}
                     </button>
-                )}
+                    {(activa || regla.estado === 'detenido') && (
+                        <button type="button" className="secundario" disabled={accionEnCurso !== null}
+                            onClick={() => cambiarRegla(activa ? 'detener' : 'reanudar')}>
+                            {activa ? 'Detener' : 'Reanudar'}
+                        </button>
+                    )}
+                </div>
             </div>
+            <label className="opcion-regla">
+                <input type="checkbox" checked={Boolean(regla.reiniciarConFoto)} disabled={accionEnCurso !== null}
+                    onChange={evento => cambiarRegla('reinicio-con-foto', { habilitado: evento.target.checked }, 'PATCH')} />
+                {etiquetaReinicioConFoto}
+            </label>
+            {Boolean(regla.reiniciarConFoto) && (
+                <form className="ventana-foto" key={regla.minutosFotoSinIA} onSubmit={guardarVentanaFoto}>
+                    <label htmlFor={`minutosFotoSinIA-${regla.id}`}>{etiquetaVentanaFoto}</label>
+                    <div className="busqueda">
+                        <input id={`minutosFotoSinIA-${regla.id}`} name="minutosFotoSinIA" type="number"
+                            min="0" max={regla.intervalo} step="any" defaultValue={regla.minutosFotoSinIA} required
+                            disabled={accionEnCurso !== null} />
+                        <button className="secundario" disabled={accionEnCurso !== null}>Guardar</button>
+                    </div>
+                </form>
+            )}
+            {resultadoFoto && (
+                <p className="detalle">
+                    <strong>{estadosFoto[resultadoFoto.estado]}</strong> ·{' '}
+                    <time dateTime={new Date(resultadoFoto.recibidaEn).toISOString()}>{formatoEnvio.format(resultadoFoto.recibidaEn)}</time>
+                    {' · '}{resultadoFoto.motivo}
+                </p>
+            )}
             {regla.detalle && <p className="detalle">{regla.detalle}</p>}
             {error && <p className="aviso error" role="alert">{error}</p>}
         </li>
     );
 }
 
-function ListaRepetitivos({ reglas, ahora, cargando, alCambiarEstado, confirmarBorrado, confirmarDetencion }) {
+function ListaRepetitivos({ reglas, ahora, cargando, repetitivoEnCurso, alCambiarRegla, confirmarBorrado, confirmarDetencion }) {
     return (
         <section className="tarjeta lista" aria-labelledby="lista-repetitivos">
             <EncabezadoLista lista="repetitivos" elementos={reglas} confirmarBorrado={confirmarBorrado}
@@ -458,8 +580,8 @@ function ListaRepetitivos({ reglas, ahora, cargando, alCambiarEstado, confirmarB
             ) : (
                 <ul>
                     {reglas.map(regla => (
-                        <FilaRepetitivo key={regla.id} regla={regla} ahora={ahora} alCambiarEstado={alCambiarEstado}
-                            confirmarBorrado={confirmarBorrado} />
+                        <FilaRepetitivo key={regla.id} regla={regla} ahora={ahora} enviando={repetitivoEnCurso === regla.id}
+                            alCambiarRegla={alCambiarRegla} confirmarBorrado={confirmarBorrado} />
                     ))}
                 </ul>
             )}
@@ -554,6 +676,15 @@ function Panel() {
         setVersionAgenda(++versionActual.current);
     }
 
+    function actualizarRegla(regla) {
+        actualizarAgenda();
+        setAhora(Date.now());
+        setAgenda(actual => ({
+            ...actual,
+            repetitivos: actual.repetitivos.map(item => item.id === regla.id ? regla : item),
+        }));
+    }
+
     function confirmarBorrado(seleccion) {
         setAvisoBorrado('');
         setConfirmacion(seleccion);
@@ -601,8 +732,8 @@ function Panel() {
             <section id="seccion-repetitivo" aria-label="Mensajes repetitivos" hidden={seccion !== 'repetitivo'}>
                 <div className="agenda">
                     <Formulario tipo="repetitivo" ahora={ahora} alGuardar={actualizarAgenda} />
-                    <ListaRepetitivos reglas={reglas} ahora={ahora} cargando={cargando}
-                        alCambiarEstado={actualizarAgenda} confirmarBorrado={confirmarBorrado}
+                    <ListaRepetitivos reglas={reglas} ahora={ahora} cargando={cargando} repetitivoEnCurso={agenda?.repetitivoEnCurso}
+                        alCambiarRegla={actualizarRegla} confirmarBorrado={confirmarBorrado}
                         confirmarDetencion={() => setConfirmacion({ lista: 'repetitivos', detenerTodos: true })} />
                 </div>
             </section>

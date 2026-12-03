@@ -4,7 +4,7 @@ function normalizarNombre(nombre) {
         : '';
 }
 
-const idPersonal = id => typeof id === 'string' && /^[^@]+@(?:c\.us|lid|s\.whatsapp\.net)$/.test(id);
+const idPersonal = id => typeof id === 'string' && /^[^\s@]+@(?:c\.us|lid|s\.whatsapp\.net)$/.test(id);
 const telefonoDeId = id => /^(\d+)@(?:c\.us|s\.whatsapp\.net)$/.exec(id)?.[1];
 const esLid = id => typeof id === 'string' && id.endsWith('@lid');
 
@@ -71,4 +71,4 @@ async function buscarDestinatarios(client, buscado) {
     return { candidatos: [...candidatos.values()], exacta };
 }
 
-module.exports = { buscarDestinatarios, normalizarNombre };
+module.exports = { buscarDestinatarios, idPersonal, normalizarNombre };
